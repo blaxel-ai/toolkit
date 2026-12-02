@@ -23,10 +23,8 @@ const (
 	mcpRequestTimeout    = 10 * time.Minute
 	mcpDrainTimeout      = 3 * time.Second
 	mcpLoginInstructions = "Run `bl login` in a terminal, then restart or reconnect this agent."
-	// mcpLoginTool is the one tool listed before login, so an agent that only
-	// looks at tools still learns it must log in, and can check the login.
-	mcpLoginTool = "login"
-	mcpLoginSteps = "Run `bl login` in a shell. It prints a login URL: show it to the user to confirm in their browser. " +
+	mcpLoginTool         = "login"
+	mcpLoginSteps        = "Run `bl login` in a shell. It prints a login URL: show it to the user to confirm in their browser. " +
 		"If bl login exits before they confirm, run `bl login` again once they have, to finish. " +
 		"Then call this tool to load the Blaxel tools."
 )
@@ -56,9 +54,7 @@ type mcpBridge struct {
 	session            string
 	protocolVersion    string
 	cancels            map[string]context.CancelFunc
-	// listedLogin is true while the agent was last given the logged-out tool
-	// list, so a login found later announces the real tools.
-	listedLogin bool
+	listedLogin        bool
 }
 
 func newMCPBridge(a mcpAuthenticator) *mcpBridge {
@@ -294,11 +290,6 @@ func (b *mcpBridge) answerLoggedOut(ctx context.Context, m rpcEnvelope) {
 	}
 }
 
-// loginFound is called when a request has a login. If the agent was given the
-// logged-out tool list, it tells the agent the tool list changed. It reports
-// whether the request is a call of the login tool, which the hosted server
-// does not have, so the bridge answers it for as long as the agent may still
-// hold the tool.
 func (b *mcpBridge) loginFound(m rpcEnvelope) bool {
 	b.stateMu.Lock()
 	listed := b.listedLogin

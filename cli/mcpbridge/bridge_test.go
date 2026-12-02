@@ -207,8 +207,6 @@ func toolNames(answer map[string]any) []string {
 	return names
 }
 
-// After a logged-out tool list, the first request with a login announces the
-// real tools; a call of the login tool is answered by the bridge.
 func TestBridgeAnnouncesToolsOnceLoggedIn(t *testing.T) {
 	var forwarded []string
 	var mu sync.Mutex
@@ -244,7 +242,6 @@ func TestBridgeAnnouncesToolsOnceLoggedIn(t *testing.T) {
 	require.Len(t, answers, 1, "the change is announced once")
 	assert.Equal(t, []string{"list_sandboxes"}, toolNames(answerFor(t, answers, 4)))
 
-	// An agent that still holds the login tool gets the same answer later.
 	answers = runBridge(t, b, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"login","arguments":{}}}`)
 	require.Len(t, answers, 1)
 	text, isError = toolText(t, answerFor(t, answers, 5))
