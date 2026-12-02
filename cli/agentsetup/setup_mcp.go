@@ -224,7 +224,6 @@ func EntryCommand(entry map[string]any) (string, []string) {
 	return parts[0], parts[1:]
 }
 
-// blCommand reports a command that runs the bl or blaxel binary.
 func blCommand(command string) bool {
 	name := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.ReplaceAll(command, `\`, "/"))), ".exe")
 	return name == "bl" || name == "blaxel"
@@ -237,8 +236,7 @@ type MCPTarget struct {
 	// Entry returns the configured server with that name, or nil.
 	Entry func(e MCPEnv, name string) map[string]any
 	// write adds the server, replacing the existing entry when replace is set.
-	write func(ctx context.Context, e MCPEnv, server MCPServer, replace bool) error
-	// remove deletes the entry with that name, for bl uninstall.
+	write     func(ctx context.Context, e MCPEnv, server MCPServer, replace bool) error
 	remove    func(ctx context.Context, e MCPEnv, name string) error
 	removable func(e MCPEnv, name string) bool
 	// hasPlugin reports whether the Blaxel plugin is installed in this agent,
@@ -316,8 +314,6 @@ func addMCPServer(ctx context.Context, e MCPEnv, target MCPTarget, server MCPSer
 		}
 		return mcpUnchanged, err
 	}
-	// bl uninstall deletes an emptied file only when setup created it. Without
-	// this record the file is kept, so a failure to save it is harmless.
 	if _, err := os.Lstat(file); isNew && err == nil {
 		_ = setMCPConfigCreated(e.Home, file, true)
 	}
@@ -649,7 +645,6 @@ func writeClaudeMCPServer(ctx context.Context, e MCPEnv, server MCPServer, repla
 	return nil
 }
 
-// claudeCommand finds the claude CLI on the PATH or where its installer puts it.
 func claudeCommand(e MCPEnv) (string, error) {
 	claude, err := e.LookPath("claude")
 	if err == nil {
@@ -665,8 +660,6 @@ func claudeCommand(e MCPEnv) (string, error) {
 	return "", err
 }
 
-// removeClaudeMCPServer removes a user-scoped server the way setup adds it:
-// with the claude CLI when there is one, else in .claude.json directly.
 func removeClaudeMCPServer(ctx context.Context, e MCPEnv, name string) error {
 	claude, err := claudeCommand(e)
 	if err != nil {
@@ -680,9 +673,6 @@ func removeClaudeMCPServer(ctx context.Context, e MCPEnv, name string) error {
 	return nil
 }
 
-// codexSetupComment ends the header of each table setup writes, so a person or
-// agent reading config.toml finds how to remove it. Uninstall matches the
-// table by its values, so the comment does not need to be there.
 const codexSetupComment = " # Added by bl setup. Remove with: bl uninstall"
 
 // codexServerTable is the [mcp_servers.NAME] table setup writes.
@@ -781,9 +771,6 @@ func replaceCodexMCPServer(file string, server MCPServer) error {
 	return writeConfigFile(file, []byte(updated))
 }
 
-// codexServerTableLines finds the lines of the [mcp_servers.NAME] table: from
-// its header to the next table header or the end of the file. start is -1
-// when the server is not written as such a table.
 func codexServerTableLines(lines []string, name string) (start, end int) {
 	header := regexp.MustCompile(`^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*("?)` + regexp.QuoteMeta(name) + `("?)[ \t]*\][ \t]*(#.*)?$`)
 	start = -1
@@ -801,9 +788,6 @@ func codexServerTableLines(lines []string, name string) (start, end int) {
 	return start, len(lines)
 }
 
-// removeCodexMCPServer deletes the [mcp_servers.NAME] table and keeps every
-// other line of the file as it was. A table at the end also loses the blank
-// line setup added before it.
 func removeCodexMCPServer(home, file, name string) error {
 	data, err := os.ReadFile(file)
 	if err != nil {
@@ -987,9 +971,6 @@ func upsertJSONConfig(file, container, name string, entry any, replace bool) (bo
 	return true, writeConfigFile(file, updated)
 }
 
-// removeJSONConfigEntry deletes container.name from a JSON configuration
-// file, and the file itself when setup created it and nothing but empty
-// objects is left in it.
 func removeJSONConfigEntry(home, file, container, name string) error {
 	_, members, err := readJSONConfig(file)
 	if err != nil {
@@ -1002,8 +983,6 @@ func removeJSONConfigEntry(home, file, container, name string) error {
 	return writeJSONConfig(home, file, members)
 }
 
-// removeJSONServer deletes container.name and reports whether it was there.
-// The container stays, even when empty.
 func removeJSONServer(members []jsonMember, container, name string) ([]jsonMember, bool, error) {
 	index := findJSONMember(members, container)
 	if index < 0 {
@@ -1025,8 +1004,6 @@ func removeJSONServer(members []jsonMember, container, name string) ([]jsonMembe
 	return members, true, nil
 }
 
-// writeJSONConfig writes the configuration members, or deletes the file when
-// setup created it and they hold nothing but empty objects.
 func writeJSONConfig(home, file string, members []jsonMember) error {
 	data, err := encodeJSONObject(members)
 	if err != nil {
@@ -1038,7 +1015,6 @@ func writeJSONConfig(home, file string, members []jsonMember) error {
 	return writeConfigFile(file, data)
 }
 
-// emptyJSONObject reports an object holding nothing but empty objects.
 func emptyJSONObject(data []byte) bool {
 	members, err := parseJSONObject(data)
 	if err != nil {
@@ -1052,9 +1028,6 @@ func emptyJSONObject(data []byte) bool {
 	return true
 }
 
-// removeConfigFile deletes a configuration file left empty. A symlinked file
-// (for example one managed in a dotfiles repository) keeps its link and gets
-// the empty contents instead.
 func removeConfigFile(file string, empty []byte) error {
 	if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() {
 		return os.Remove(file)
@@ -1062,9 +1035,6 @@ func removeConfigFile(file string, empty []byte) error {
 	return writeConfigFile(file, empty)
 }
 
-// removeMCPConfigFile deletes an agent configuration file left empty, and its
-// record, when setup created it. A file that was there before setup is the
-// user's: it keeps the empty contents.
 func removeMCPConfigFile(home, file string, empty []byte) error {
 	if !mcpConfigCreated(home, file) {
 		return writeConfigFile(file, empty)

@@ -15,8 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// snapshot records every file under root with its contents, to show a plan
-// changed nothing.
 func snapshot(t *testing.T, root string) map[string]string {
 	t.Helper()
 	files := map[string]string{}
@@ -24,7 +22,6 @@ func snapshot(t *testing.T, root string) map[string]string {
 		if err != nil {
 			return err
 		}
-		// Windows skill links are junctions, which read as irregular.
 		if entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 			target, err := os.Readlink(path)
 			files[path] = "link:" + target
@@ -40,9 +37,6 @@ func snapshot(t *testing.T, root string) map[string]string {
 	return files
 }
 
-// planMCPUninstall plans the MCP part. Every such plan ends by turning
-// automatic MCP updates off; that item is checked here and left out, so tests
-// see the servers alone.
 func planMCPUninstall(t *testing.T, e MCPEnv) UninstallPlan {
 	t.Helper()
 	plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true})
@@ -73,8 +67,6 @@ func itemDetails(items []UninstallItem) map[string]string {
 	return details
 }
 
-// For every agent, uninstall removes exactly the servers setup wrote. The
-// agent's other servers stay, and a file setup created is deleted again.
 func TestUninstallRemovesWhatSetupWroteForEveryAgent(t *testing.T) {
 	ids := make([]string, 0, len(MCPTargets))
 	for id := range MCPTargets {
@@ -162,8 +154,6 @@ func TestUninstallKeepsChangedEntries(t *testing.T) {
 	}
 }
 
-// Earlier setups added the hosted server, and any installed bl may have
-// written the bl mcp entry.
 func TestUninstallRemovesEarlierBlaxelEntries(t *testing.T) {
 	var commands []fakeCommand
 	e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
@@ -175,12 +165,9 @@ func TestUninstallRemovesEarlierBlaxelEntries(t *testing.T) {
 	assert.Equal(t, map[string]string{cursor: "blaxel", vscode: "blaxel"}, itemDetails(plan.Remove))
 	runUninstallPlan(t, plan)
 	assert.JSONEq(t, `{"mcpServers":{"mine":{"url":"https://example.com"}}}`, readTestFile(t, cursor))
-	// No record says this setup created the file, so it stays, empty.
 	assert.JSONEq(t, `{"servers":{}}`, readTestFile(t, vscode))
 }
 
-// Setup adds Claude Code's servers with the claude CLI, which also writes an
-// empty env; uninstall removes them the same way.
 func TestUninstallUsesTheClaudeCLI(t *testing.T) {
 	var commands []fakeCommand
 	e := testMCPEnv(t.TempDir(), map[string]string{"PATH_HAS_claude": "1"}, &commands, "", nil)
@@ -197,7 +184,6 @@ func TestUninstallUsesTheClaudeCLI(t *testing.T) {
 	}, commands)
 }
 
-// Codex keeps the user's comments and formatting: only the appended tables go.
 func TestUninstallRestoresTheCodexConfig(t *testing.T) {
 	var commands []fakeCommand
 	e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
@@ -208,14 +194,11 @@ func TestUninstallRestoresTheCodexConfig(t *testing.T) {
 	runUninstallPlan(t, planMCPUninstall(t, e))
 	assert.Equal(t, original, readTestFile(t, file))
 
-	// A table in the middle of the file takes its trailing blank line along.
 	writeTestFile(t, file, "[mcp_servers.blaxel-docs]\nurl = \"https://docs.blaxel.ai/mcp\"\n\n[profile]\nname = \"me\"\n")
 	runUninstallPlan(t, planMCPUninstall(t, e))
 	assert.Equal(t, "[profile]\nname = \"me\"\n", readTestFile(t, file))
 }
 
-// Windows editors save CRLF. The Goose config comes back with its comments
-// and settings as they were, in LF.
 func TestUninstallRestoresACRLFGooseConfig(t *testing.T) {
 	var commands []fakeCommand
 	e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
@@ -236,7 +219,6 @@ func TestUninstallJSONKeepsOtherSettings(t *testing.T) {
 	runUninstallPlan(t, planMCPUninstall(t, e))
 	assert.JSONEq(t, `{"theme":"dark","mcpServers":{}}`, readTestFile(t, file))
 
-	// A symlinked file (from dotfiles) keeps its link.
 	if runtime.GOOS != "windows" {
 		cursor := MCPTargets["cursor"].File(e)
 		dotfiles := filepath.Join(t.TempDir(), "mcp.json")
@@ -251,9 +233,6 @@ func TestUninstallJSONKeepsOtherSettings(t *testing.T) {
 	}
 }
 
-// A file left empty is deleted only when setup created it. One that was there
-// before setup, even empty, is the user's and stays, as does any file when the
-// record of what setup created is damaged.
 func TestUninstallDeletesOnlyConfigFilesSetupCreated(t *testing.T) {
 	servers := []MCPServer{testResourceServer, testDocsServer}
 	for _, fixture := range []struct{ name, target, before, after string }{
@@ -276,7 +255,6 @@ func TestUninstallDeletesOnlyConfigFilesSetupCreated(t *testing.T) {
 		e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
 		target := MCPTargets["cursor"]
 		require.NoError(t, ConfigureAgentMCP(context.Background(), e, target, servers[:1]).Err)
-		// A later setup adds to the file and keeps the record.
 		require.NoError(t, ConfigureAgentMCP(context.Background(), e, target, servers).Err)
 		assert.True(t, mcpConfigCreated(e.Home, target.File(e)))
 		runUninstallPlan(t, planMCPUninstall(t, e))
@@ -294,7 +272,6 @@ func TestUninstallDeletesOnlyConfigFilesSetupCreated(t *testing.T) {
 	})
 }
 
-// An entry that changes after the plan is kept.
 func TestUninstallRechecksBeforeRemoving(t *testing.T) {
 	var commands []fakeCommand
 	e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
@@ -344,7 +321,6 @@ func installTestSkills(t *testing.T, home string) {
 
 func TestUninstallRemovesInstalledSkills(t *testing.T) {
 	home := t.TempDir()
-	// The user's own skills, and a skill another tool recorded, stay.
 	writeTestFile(t, filepath.Join(home, ".agents", "skills", "my-skill", "SKILL.md"), skillManifest("my-skill"))
 	writeTestFile(t, filepath.Join(home, ".claude", "skills", "mine", "SKILL.md"), skillManifest("mine"))
 	writeTestFile(t, SkillsLockPath(home, noEnv), `{"version":3,"skills":{"my-skill":{"source":"me/skills","skillFolderHash":"abc"}},"dismissed":{}}`)
@@ -354,7 +330,7 @@ func TestUninstallRemovesInstalledSkills(t *testing.T) {
 	plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, MCP: testMCPEnv(home, nil, nil, "", nil), SkipMCP: true})
 	require.NoError(t, err)
 	assert.Equal(t, before, snapshot(t, home), "planning changes nothing")
-	link := "link" // a junction on Windows
+	link := "link"
 	agents, claude, pi := filepath.Join(home, ".agents"), filepath.Join(home, ".claude", "skills"), filepath.Join(home, ".pi", "agent", "skills")
 	assert.Equal(t, map[string]string{
 		filepath.Join(claude, "blaxel-cli"):           link,
@@ -383,7 +359,6 @@ func TestUninstallRemovesInstalledSkills(t *testing.T) {
 	assert.Empty(t, again.Remove, "a second uninstall finds nothing")
 }
 
-// A lock file that held only the Blaxel skills is deleted with them.
 func TestUninstallDeletesTheLockFileItCreated(t *testing.T) {
 	home := t.TempDir()
 	installTestSkills(t, home)
@@ -394,8 +369,6 @@ func TestUninstallDeletesTheLockFileItCreated(t *testing.T) {
 	assert.Empty(t, dirNames(t, filepath.Join(home, ".agents", "skills")))
 }
 
-// Edited skills and skills linked from another tool (ENG-5458) are kept,
-// with their agent links and lock entries.
 func TestUninstallKeepsEditedAndExternallyManagedSkills(t *testing.T) {
 	home := t.TempDir()
 	installTestSkills(t, home)
@@ -421,8 +394,6 @@ func TestUninstallKeepsEditedAndExternallyManagedSkills(t *testing.T) {
 	assert.Equal(t, skillManifest("blaxel-cli")+"External fork.\n", readTestFile(t, filepath.Join(external, "SKILL.md")))
 }
 
-// An agent folder that is the shared one under another name is not a second
-// place to remove from.
 func TestUninstallSkipsAgentFoldersLinkedToTheSharedOne(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinked folders")
@@ -443,7 +414,6 @@ func TestUninstallSkipsAgentFoldersLinkedToTheSharedOne(t *testing.T) {
 	require.NoError(t, err, "the agent's link to the shared folder stays")
 }
 
-// A skill folder deleted by hand leaves only its record and agent links.
 func TestUninstallCleansUpAfterADeletedSkill(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("dangling links")
@@ -482,13 +452,11 @@ func TestUninstallTurnsOffAutomaticMCPUpdatesOnce(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, again.Remove, "a second uninstall finds nothing")
 
-	// bl setup turns them back on, which removes the saved state.
 	require.NoError(t, SetMCPAutoUpdate(e.Home, true))
 	assert.False(t, MCPAutoUpdateOff(e.Home))
 	assert.NoFileExists(t, mcpSetupStatePath(e.Home))
 	require.NoError(t, SetMCPAutoUpdate(e.Home, true), "turning on twice is fine")
 
-	// A damaged state never adds servers back, and uninstall saves it again.
 	writeTestFile(t, mcpSetupStatePath(e.Home), "{broken")
 	assert.True(t, MCPAutoUpdateOff(e.Home))
 	plan, err = PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true})
@@ -514,9 +482,6 @@ func TestUninstallTurnsOffAutomaticUpdatesOnce(t *testing.T) {
 	assert.Empty(t, plan.Remove)
 }
 
-// bl setup turns automatic skills updates back on after bl uninstall turned
-// them off, but never after the user turned them off, before or after the
-// uninstall. Either way the uninstall holds until bl setup.
 func TestResumeSkillsAutoUpdateOnlyAfterUninstall(t *testing.T) {
 	disabled := false
 	t.Run("uninstall", func(t *testing.T) {

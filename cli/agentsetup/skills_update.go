@@ -46,10 +46,7 @@ type SkillsUpdateState struct {
 	Skip                string            `json:"skip,omitempty"`
 	SkippedSkills       []string          `json:"skippedSkills,omitempty"`
 	Failure             string            `json:"failure,omitempty"`
-	// Uninstalled is set by bl uninstall: nothing installs or updates the
-	// skills automatically until bl setup clears it. It is kept apart from
-	// AutoUpdate, the user's own choice, which both commands leave as it is.
-	Uninstalled bool `json:"uninstalled,omitempty"`
+	Uninstalled         bool              `json:"uninstalled,omitempty"`
 }
 
 func skillsUpdateStatePath(home string) string {
@@ -320,8 +317,6 @@ func UpdateSkills(ctx context.Context, out io.Writer) error {
 }
 
 // SetSkillsAutoUpdate saves this machine's automatic skills update preference.
-// It is the user's own choice, which bl setup keeps. After bl uninstall, the
-// skills stay off until bl setup either way.
 func SetSkillsAutoUpdate(ctx context.Context, enabled bool) error {
 	updater, err := DefaultSkillsUpdater(core.GetVersion())
 	if err != nil {
@@ -332,15 +327,11 @@ func SetSkillsAutoUpdate(ctx context.Context, enabled bool) error {
 	})
 }
 
-// SkillsAutoUpdateOffByUninstall reports whether bl uninstall turned automatic
-// skills installs and updates off, and bl setup has not turned them back on.
 func SkillsAutoUpdateOffByUninstall(home string) bool {
 	state, err := ReadSkillsUpdateState(home)
 	return err == nil && state.Uninstalled
 }
 
-// ResumeSkillsAutoUpdate turns automatic skills updates back on when bl
-// uninstall turned them off. A user's bl skills autoupdate off stays.
 func ResumeSkillsAutoUpdate(ctx context.Context, home string) error {
 	if !SkillsAutoUpdateOffByUninstall(home) {
 		return nil

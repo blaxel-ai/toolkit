@@ -22,18 +22,15 @@ func init() {
 
 type uninstallOptions struct {
 	yes, dryRun, skipSkills, skipMCP bool
-	// interactive is true in a terminal, where uninstall can ask first.
-	interactive bool
-	home        string
-	env         func(string) string
-	mcp         agentsetup.MCPEnv
-	in          io.Reader
-	out         io.Writer
-	cli         agentsetup.CLIInstall
+	interactive                      bool
+	home                             string
+	env                              func(string) string
+	mcp                              agentsetup.MCPEnv
+	in                               io.Reader
+	out                              io.Writer
+	cli                              agentsetup.CLIInstall
 }
 
-// errUninstallIncomplete exits with status 1 after uninstall has said why:
-// nothing was confirmed, or something could not be removed.
 var errUninstallIncomplete = errors.New("uninstall incomplete")
 
 func UninstallCmd() *cobra.Command {
@@ -69,7 +66,6 @@ servers back and turns their automatic updates on again.`,
   bl uninstall --skip-skills`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true, SilenceErrors: true,
-		// Uninstall needs no login, workspace or project settings.
 		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			home, err := os.UserHomeDir()
@@ -171,7 +167,6 @@ func runUninstall(ctx context.Context, options uninstallOptions) error {
 	return nil
 }
 
-// printUninstallItems lists items under their group, one line per path.
 func printUninstallItems(out io.Writer, home string, items []agentsetup.UninstallItem) {
 	group := ""
 	for _, item := range items {
@@ -197,7 +192,6 @@ func printUninstallKept(out io.Writer, home string, kept []agentsetup.UninstallI
 	}
 }
 
-// printCLIRemoval tells how to remove bl itself, which is still running.
 func printCLIRemoval(out io.Writer, options uninstallOptions) {
 	steps := agentsetup.CLIRemovalSteps(options.cli)
 	_, _ = fmt.Fprintln(out, "\nTo remove the bl CLI as well:")

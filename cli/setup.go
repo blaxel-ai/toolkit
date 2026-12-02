@@ -27,8 +27,7 @@ const (
 	loginInstallEnv = "BL_INSTALL_LOGIN"
 	// trackingInstallEnv=false disables usage capture and setup's tracking choice.
 	trackingInstallEnv = "BL_INSTALL_TRACKING"
-	// installerEnv=1 marks a setup the install scripts started.
-	installerEnv = "BL_INSTALLER"
+	installerEnv       = "BL_INSTALLER"
 	// The installers describe what they already did, for the setup screens.
 	installerShellEnv  = "BL_INSTALLER_SHELL"
 	installerReloadEnv = "BL_INSTALLER_RELOAD"
@@ -360,8 +359,6 @@ func setupOffers(options setupOptions) (skills, mcp bool) {
 		!options.skipMCP && !envDisabled(options.env, mcpInstallEnv) && !heldMCP
 }
 
-// uninstallHeldBack reports what an install script leaves out because an
-// earlier bl uninstall removed it; only a setup you run adds it back.
 func uninstallHeldBack(options setupOptions) (skills, mcp bool) {
 	if options.env(installerEnv) != "1" {
 		return false, false
@@ -371,7 +368,6 @@ func uninstallHeldBack(options setupOptions) (skills, mcp bool) {
 	return skills, mcp
 }
 
-// uninstallHeldBackLabel names what uninstallHeldBack holds back, or "".
 func uninstallHeldBackLabel(options setupOptions) string {
 	switch skills, mcp := uninstallHeldBack(options); {
 	case skills && mcp:
@@ -551,8 +547,6 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 		Tasks:    func(chosen map[string]bool) []ui.Task { return setupTasks(options, plan, chosen, outcome) },
 	}
 	var chosen map[string]bool
-	// Set when the skills or the MCP servers were chosen and went in without
-	// a failure: only then does setup lift what bl uninstall held back.
 	var skillsAdded, mcpAdded bool
 	setup.Summary = func(results map[string]ui.Result) ui.Summary {
 		chosen = map[string]bool{}
@@ -592,8 +586,6 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 	if err != nil {
 		return err
 	}
-	// Adding the MCP servers or the skills turns their automatic updates back
-	// on, after bl uninstall turned them off. A failed install keeps them off.
 	if mcpAdded {
 		if err := agentsetup.SetMCPAutoUpdate(options.home, true); err != nil {
 			_, _ = fmt.Fprintf(options.out, "  Could not turn automatic MCP updates back on: %v\n", err)
@@ -747,7 +739,7 @@ func setupSummary(options setupOptions, plan setupPlan, chosen map[string]bool, 
 		_, ran := results["mcp:"+agent.ID]
 		if offerSkills, offerMCP := setupOffers(options); !ran && status.complete(offerSkills, offerMCP) {
 			if !status.skills && len(status.has) == 0 {
-				continue // nothing offered, and nothing there
+				continue
 			}
 			parts = append(parts, "already set up")
 			if !status.noSkills {
@@ -924,7 +916,6 @@ func runSetupRefresh(ctx context.Context, options setupOptions) {
 	if state, err := agentsetup.ReadSkillsUpdateState(options.home); err != nil || agentsetup.SkillsUpdateDisabled(state, options.env) != "" {
 		skills = false
 	}
-	// After bl uninstall, only bl setup adds the MCP servers back.
 	if agentsetup.MCPAutoUpdateOff(options.home) {
 		mcp = false
 	}

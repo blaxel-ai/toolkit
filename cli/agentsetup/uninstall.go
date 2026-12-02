@@ -14,14 +14,10 @@ import (
 	"strings"
 )
 
-// UninstallItem is one thing bl uninstall removes, or keeps and says why.
 type UninstallItem struct {
-	// Group names the kind of item: MCP servers, Skills or Skills updates.
-	Group string
-	// Path is the file or folder; Detail what in it, or why it is kept.
+	Group        string
 	Path, Detail string
-	// Err is why the item could not be removed, after Run.
-	Err error
+	Err          error
 
 	apply func(ctx context.Context) error
 }
@@ -33,21 +29,14 @@ const (
 	UninstallGroupUpdates    = "Skills updates"
 )
 
-// UninstallPlan is what bl uninstall removes: the Blaxel MCP servers and
-// skills that bl setup, bl skills and bl mcp wrote and nobody changed since,
-// and the automatic updates that would add them back. Everything else is kept.
 type UninstallPlan struct {
-	Remove, Keep []UninstallItem
-	// AutoUpdateOff is set when uninstall turns automatic skills updates off, and
-	// MCPAutoUpdateOff when upgrades and install scripts stop adding the MCP
-	// servers.
+	Remove, Keep                    []UninstallItem
 	AutoUpdateOff, MCPAutoUpdateOff bool
 
 	home   string
 	skills bool
 }
 
-// UninstallOptions selects what to plan, and where.
 type UninstallOptions struct {
 	Home                string
 	Env                 func(string) string
@@ -55,7 +44,6 @@ type UninstallOptions struct {
 	SkipSkills, SkipMCP bool
 }
 
-// PlanUninstall finds what bl uninstall removes. It changes nothing.
 func PlanUninstall(ctx context.Context, options UninstallOptions) (UninstallPlan, error) {
 	plan := UninstallPlan{home: options.Home}
 	if !options.SkipSkills {
@@ -69,8 +57,6 @@ func PlanUninstall(ctx context.Context, options UninstallOptions) (UninstallPlan
 	return plan, nil
 }
 
-// Run removes the planned items, and returns them with the problem each met.
-// Every item is checked again first: one that changed since the plan is kept.
 func (p UninstallPlan) Run(ctx context.Context) ([]UninstallItem, error) {
 	items := make([]UninstallItem, len(p.Remove))
 	copy(items, p.Remove)
@@ -83,14 +69,11 @@ func (p UninstallPlan) Run(ctx context.Context) ([]UninstallItem, error) {
 	if !p.skills {
 		return items, run()
 	}
-	// Hold the skills lock, so no update installs skills while they go.
 	return items, withSkillsUpdateLock(ctx, p.home, true, run)
 }
 
 var errChangedSincePlan = errors.New("changed since the plan; left as it is")
 
-// addMCP plans the Blaxel MCP servers to remove from every agent setup knows,
-// detected or not.
 func (p *UninstallPlan) addMCP(ctx context.Context, e MCPEnv) {
 	seen := map[string]bool{}
 	for _, agent := range SetupAgents() {
@@ -132,8 +115,6 @@ func (p *UninstallPlan) addMCP(ctx context.Context, e MCPEnv) {
 				return errors.Join(problems...)
 			}})
 	}
-	// Without automatic updates, neither a CLI upgrade nor an install script
-	// adds the servers back; bl setup does.
 	if home := p.home; !mcpAutoUpdateSavedOff(home) {
 		p.MCPAutoUpdateOff = true
 		p.Remove = append(p.Remove, UninstallItem{Group: UninstallGroupMCPUpdates, Path: mcpSetupStatePath(home), Detail: "automatic updates off",
@@ -141,10 +122,6 @@ func (p *UninstallPlan) addMCP(ctx context.Context, e MCPEnv) {
 	}
 }
 
-// blaxelMCPEntry reports whether the entry is exactly what Blaxel writes for
-// this target: the docs server, bl mcp started from a bl binary, or the
-// hosted server that earlier versions added. Disabled, extended or otherwise
-// changed entries are not.
 func blaxelMCPEntry(ctx context.Context, target MCPTarget, name string, entry map[string]any) bool {
 	var candidates []MCPServer
 	switch name {
@@ -171,14 +148,10 @@ func blaxelMCPEntry(ctx context.Context, target MCPTarget, name string, entry ma
 	return false
 }
 
-// fullPath reports whether command names one file rather than a PATH
-// lookup. On Windows that includes a path rooted on the current drive.
 func fullPath(command string) bool {
 	return filepath.IsAbs(command) || strings.HasPrefix(filepath.ToSlash(command), "/")
 }
 
-// writtenMCPEntry is the entry the target's own writer adds for the server,
-// read back the same way, from an empty scratch home.
 func writtenMCPEntry(ctx context.Context, target MCPTarget, server MCPServer) (map[string]any, error) {
 	home, err := os.MkdirTemp("", "blaxel-uninstall-")
 	if err != nil {
@@ -199,8 +172,6 @@ func writtenMCPEntry(ctx context.Context, target MCPTarget, server MCPServer) (m
 	return target.Entry(scratch, server.Name), nil
 }
 
-// withoutEmptyMaps drops an empty env or headers, which the claude CLI
-// writes and changes nothing.
 func withoutEmptyMaps(entry map[string]any) map[string]any {
 	entry = maps.Clone(entry)
 	for _, key := range []string{"env", "headers"} {
@@ -211,10 +182,6 @@ func withoutEmptyMaps(entry map[string]any) map[string]any {
 	return entry
 }
 
-// addSkills plans the Blaxel skills to remove, with the ownership rule of
-// automatic updates: a folder in ~/.agents/skills goes only while it still
-// has the contents recorded when it was installed. Links managed elsewhere
-// and edited folders stay, with their lock entries.
 func (p *UninstallPlan) addSkills(home string, env func(string) string) error {
 	lockFile := SkillsLockPath(home, env)
 	data, err := os.ReadFile(lockFile)
@@ -285,7 +252,6 @@ func (p *UninstallPlan) addSkills(home string, env func(string) string) error {
 				links = append(links, UninstallItem{Group: UninstallGroupSkills, Path: link, Detail: "link",
 					apply: func(context.Context) error { return removeSkillLink(link, target) }})
 			case info.IsDir():
-				// Where directory links are unavailable, agents got a copy.
 				if baseline == "" || !sameSkillHash(link, baseline) {
 					kept = append(kept, UninstallItem{Group: UninstallGroupSkills, Path: link, Detail: "changed since it was installed"})
 					continue
@@ -295,12 +261,10 @@ func (p *UninstallPlan) addSkills(home string, env func(string) string) error {
 			}
 		}
 	}
-	// Links first, so no agent is left with a link to a removed folder.
 	remove := slices.Concat(links, folders)
 	if len(names) > 0 {
 		remove = append(remove, UninstallItem{Group: UninstallGroupSkills, Path: lockFile, Detail: "entries for " + joinSkillsNames(names),
 			apply: func(context.Context) error {
-				// A folder that could not be removed keeps its entry.
 				gone := slices.DeleteFunc(slices.Clone(names), func(name string) bool {
 					_, err := os.Lstat(folderOf[name])
 					return !errors.Is(err, os.ErrNotExist)
@@ -308,9 +272,6 @@ func (p *UninstallPlan) addSkills(home string, env func(string) string) error {
 				return removeSkillsLockEntries(lockFile, gone)
 			}})
 	}
-	// Without automatic updates, neither bl, a CLI upgrade nor an install
-	// script reinstalls skills. The saved state keeps only the uninstall mark,
-	// which bl setup clears, and the user's own update choice, which it keeps.
 	off := SkillsUpdateState{Uninstalled: true}
 	state, stateErr := ReadSkillsUpdateState(home)
 	if stateErr == nil {
@@ -326,14 +287,11 @@ func (p *UninstallPlan) addSkills(home string, env func(string) string) error {
 	return nil
 }
 
-// sameSkillHash reports whether a skill folder has the recorded contents.
 func sameSkillHash(dir, baseline string) bool {
 	hash, err := localSkillHash(dir)
 	return err == nil && hash == baseline
 }
 
-// skillsBaseInsideHome reports whether ~/.agents/skills, followed through any
-// link (for example from dotfiles), stays in the home folder.
 func skillsBaseInsideHome(home, base string) (bool, error) {
 	resolvedBase, err := resolveSkillPath(base)
 	if err != nil {
@@ -347,9 +305,6 @@ func skillsBaseInsideHome(home, base string) (bool, error) {
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel), nil
 }
 
-// agentSkillRoots returns the skills folders of agents that do not read
-// ~/.agents/skills, where setup links each skill. Folders that are the shared
-// one under another name are left out.
 func agentSkillRoots(paths SkillsAgentPaths, base string) ([]string, error) {
 	resolvedBase, err := resolveSkillPath(base)
 	if err != nil {
@@ -376,7 +331,6 @@ func agentSkillRoots(paths SkillsAgentPaths, base string) ([]string, error) {
 	return roots, nil
 }
 
-// removeSkillLink removes an agent's link while it still points at the folder.
 func removeSkillLink(link, target string) error {
 	info, err := os.Lstat(link)
 	if errors.Is(err, os.ErrNotExist) {
@@ -391,8 +345,6 @@ func removeSkillLink(link, target string) error {
 	return os.Remove(link)
 }
 
-// removeSkillCopy removes a skill folder while it still has the contents
-// that were installed.
 func removeSkillCopy(dir, baseline string) error {
 	info, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -407,8 +359,6 @@ func removeSkillCopy(dir, baseline string) error {
 	return os.RemoveAll(dir)
 }
 
-// removeSkillsLockEntries deletes the named skills from the skills lock file,
-// keeping every other entry, and deletes the file when nothing is left in it.
 func removeSkillsLockEntries(file string, names []string) error {
 	data, err := os.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {

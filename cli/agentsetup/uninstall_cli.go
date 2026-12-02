@@ -8,26 +8,18 @@ import (
 	"strings"
 )
 
-// CLIRemovalStep is a command that removes part of the bl CLI, or, without
-// one, a step to take by hand.
 type CLIRemovalStep struct {
 	Command, Note string
 }
 
-// CLIInstall describes the running bl, to tell how to remove it.
 type CLIInstall struct {
-	// Executable is the running bl, as os.Executable returns it.
 	Executable, Home, GOOS string
 	Env                    func(string) string
-	// Sudo reports a folder that needs sudo to change.
-	Sudo func(string) bool
+	Sudo                   func(string) bool
 }
 
 const installerMarker = "# Added by the Blaxel installer"
 
-// CLIRemovalSteps returns how to remove the bl CLI, for the way it was
-// installed: Homebrew, install.sh, install.ps1 or a binary copied by hand.
-// bl uninstall prints them and never deletes the binary that is running.
 func CLIRemovalSteps(install CLIInstall) []CLIRemovalStep {
 	var steps []CLIRemovalStep
 	resolved, err := filepath.EvalSymlinks(install.Executable)
@@ -50,8 +42,6 @@ func CLIRemovalSteps(install CLIInstall) []CLIRemovalStep {
 		Note: "your Blaxel logins and settings"})
 }
 
-// install.sh puts bl and blaxel in ~/.local/bin, shell completions where each
-// shell loads them, and PATH lines in the shell's startup file.
 func unixCLIRemoval(install CLIInstall) []CLIRemovalStep {
 	var steps []CLIRemovalStep
 	dir := filepath.Dir(install.Executable)
@@ -84,8 +74,6 @@ func unixCLIRemoval(install CLIInstall) []CLIRemovalStep {
 	return steps
 }
 
-// install.ps1 puts bl.exe and blaxel.exe in %LOCALAPPDATA%\blaxel, or the
-// folder bl upgrade runs from, and adds that folder to the user's Path.
 func windowsCLIRemoval(install CLIInstall) []CLIRemovalStep {
 	var steps []CLIRemovalStep
 	dir := filepath.Dir(install.Executable)
@@ -112,7 +100,6 @@ func windowsCLIRemoval(install CLIInstall) []CLIRemovalStep {
 	return steps
 }
 
-// existing returns the files that exist, joined to dir.
 func existing(dir string, names ...string) []string {
 	var files []string
 	for _, name := range names {
@@ -126,8 +113,6 @@ func existing(dir string, names ...string) []string {
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 
-// shellPath writes a path for a POSIX shell: ~/... in the home folder, quoted
-// when it needs to be.
 func shellPath(home, path string) string {
 	if relative, err := filepath.Rel(home, path); err == nil && !strings.HasPrefix(relative, "..") && shellSafe.MatchString(filepath.ToSlash(relative)) {
 		return "~/" + filepath.ToSlash(relative)

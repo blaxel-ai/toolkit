@@ -102,8 +102,6 @@ for agent, (relative, container, url_key, local_type, remote_type) in agents.ite
         assert result.returncode == 0, result.stdout + result.stderr
         assert before == file.read_bytes(), agent
 
-        # bl uninstall lists both entries, removes them only with --yes, and
-        # leaves the rest of the file as it was.
         for flags in [("--dry-run",), ()]:
             result = uninstall(home, *flags)
             assert result.returncode == (0 if flags else 1), (agent, flags, result.stdout, result.stderr)
@@ -112,8 +110,6 @@ for agent, (relative, container, url_key, local_type, remote_type) in agents.ite
         result = uninstall(home, "--yes")
         assert result.returncode == 0, (agent, result.stdout, result.stderr)
         assert json.loads(file.read_text(encoding="utf-8")) == config, (agent, file.read_text(encoding="utf-8"))
-        # Upgrades and install scripts then leave the servers out; bl setup
-        # adds them back.
         uninstalled = file.read_bytes()
         result = refresh(home)
         assert result.returncode == 0, (agent, result.stdout, result.stderr)
@@ -133,7 +129,6 @@ for agent, (relative, container, url_key, local_type, remote_type) in agents.ite
         assert result.returncode == 0, result.stdout + result.stderr
         assert before == file.read_bytes(), agent
 
-        # bl uninstall keeps a server the user changed, and says so.
         result = uninstall(home, "--yes")
         assert result.returncode == 0, (agent, result.stdout, result.stderr)
         assert "blaxel: not what setup writes" in result.stdout, (agent, result.stdout)

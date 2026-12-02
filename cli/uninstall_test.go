@@ -15,8 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// setUpForUninstall installs what bl setup writes for Claude Code and Cursor
-// in a temporary home, next to a server of the user's own.
 func setUpForUninstall(t *testing.T) (uninstallOptions, *bytes.Buffer) {
 	t.Helper()
 	home := t.TempDir()
@@ -79,8 +77,6 @@ func TestUninstallDryRunChangesNothing(t *testing.T) {
 	assert.NotContains(t, text, "bl upgrade adds")
 }
 
-// Without a terminal and without --yes, uninstall lists what it would remove,
-// says how to confirm, and exits with an error instead of waiting.
 func TestUninstallWithoutATerminalNeedsYes(t *testing.T) {
 	options, out := setUpForUninstall(t)
 	before := homeFiles(t, options.home)
@@ -151,9 +147,6 @@ func TestUninstallSkipFlags(t *testing.T) {
 	assert.NotContains(t, out.String(), "run bl setup to add them back")
 }
 
-// After bl uninstall, upgrades and install scripts leave the skills and MCP
-// servers out, even when BL_INSTALL_SKILLS or BL_INSTALL_MCP is true; a bl
-// setup you run adds them back and turns their automatic updates on again.
 func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
 	options, _ := setUpForUninstall(t)
 	options.yes = true
@@ -164,7 +157,6 @@ func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
 	require.True(t, agentsetup.MCPAutoUpdateOff(home))
 	require.True(t, agentsetup.SkillsAutoUpdateOffByUninstall(home))
 
-	// bl upgrade, Homebrew and the install scripts on an existing install refresh.
 	recorder := &setupRecorder{}
 	refresh := testSetupOptions(t, home, map[string]string{mcpInstallEnv: "true", agentsetup.SkillsInstallEnv: "true"}, recorder)
 	runSetupRefresh(context.Background(), refresh)
@@ -173,8 +165,6 @@ func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(home, ".claude.json"))
 	assert.Contains(t, recorder.text(t), "skills skipped; MCP skipped")
 
-	// The install scripts on a new install run bl setup, and say why the
-	// agents get nothing.
 	recorder = &setupRecorder{}
 	installer := testSetupOptions(t, home, map[string]string{installerEnv: "1", installerShellEnv: "bl on PATH"}, recorder)
 	installer.yes = true
@@ -189,15 +179,12 @@ func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
 	assert.Contains(t, text, "skills and MCP servers stay removed after bl uninstall")
 	assert.Contains(t, text, "add the skills and MCP servers back")
 
-	// A setup that leaves both out keeps their updates off.
 	skipped := testSetupOptions(t, home, map[string]string{}, &setupRecorder{})
 	skipped.skipMCP, skipped.skipSkills = true, true
 	require.NoError(t, runSetup(context.Background(), skipped))
 	assert.True(t, agentsetup.MCPAutoUpdateOff(home))
 	assert.True(t, agentsetup.SkillsAutoUpdateOffByUninstall(home))
 
-	// A setup whose skills install fails keeps the skills off; the MCP
-	// servers that went in come back on.
 	failing := testSetupOptions(t, home, map[string]string{}, &setupRecorder{})
 	failing.installSkills = func(context.Context, []agentsetup.SkillsAgent) (agentsetup.SkillsInstallResult, error) {
 		return agentsetup.SkillsInstallResult{}, errors.New("archive unavailable")
@@ -207,7 +194,6 @@ func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
 	assert.False(t, agentsetup.MCPAutoUpdateOff(home))
 	require.NoError(t, agentsetup.SetMCPAutoUpdate(home, false))
 
-	// bl setup adds them back and turns their automatic updates on.
 	recorder = &setupRecorder{}
 	setup := testSetupOptions(t, home, map[string]string{}, recorder)
 	require.NoError(t, runSetup(context.Background(), setup))
@@ -222,8 +208,6 @@ func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
 	assert.Empty(t, agentsetup.SkillsUpdateDisabled(state, noEnv))
 }
 
-// bl skills autoupdate off, before or after bl uninstall, keeps the skills
-// removed until bl setup, and bl setup keeps the user's choice.
 func TestUninstallKeepsSkillsOffWithTheUsersUpdatesChoice(t *testing.T) {
 	disabled := false
 	for _, before := range []bool{true, false} {
@@ -246,12 +230,10 @@ func TestUninstallKeepsSkillsOffWithTheUsersUpdatesChoice(t *testing.T) {
 			}
 			require.True(t, agentsetup.SkillsAutoUpdateOffByUninstall(home))
 
-			// bl upgrade and Homebrew refresh.
 			recorder := &setupRecorder{}
 			runSetupRefresh(context.Background(), testSetupOptions(t, home, map[string]string{agentsetup.SkillsInstallEnv: "true"}, recorder))
 			assert.Empty(t, recorder.skillsAgents)
 
-			// The install scripts on a new install.
 			recorder = &setupRecorder{}
 			installer := testSetupOptions(t, home, map[string]string{installerEnv: "1", installerShellEnv: "bl on PATH"}, recorder)
 			installer.yes = true
@@ -259,7 +241,6 @@ func TestUninstallKeepsSkillsOffWithTheUsersUpdatesChoice(t *testing.T) {
 			assert.Empty(t, recorder.skillsAgents)
 			assert.Contains(t, recorder.text(t), "skills and MCP servers stay removed after bl uninstall")
 
-			// bl setup adds them back, and only clears the uninstall.
 			recorder = &setupRecorder{}
 			require.NoError(t, runSetup(context.Background(), testSetupOptions(t, home, map[string]string{}, recorder)))
 			assert.NotEmpty(t, recorder.skillsAgents)
@@ -271,7 +252,6 @@ func TestUninstallKeepsSkillsOffWithTheUsersUpdatesChoice(t *testing.T) {
 	}
 }
 
-// A user's bl skills autoupdate off survives bl setup.
 func TestSetupKeepsTheUsersSkillsUpdatesChoice(t *testing.T) {
 	home := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))

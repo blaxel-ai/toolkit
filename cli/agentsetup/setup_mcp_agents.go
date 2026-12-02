@@ -469,8 +469,6 @@ func encodeGooseConfig(root *yaml.Node) ([]byte, error) {
 	return data.Bytes(), nil
 }
 
-// emptyYAMLMapping reports a mapping holding nothing but empty mappings, such
-// as the extensions setup alone added.
 func emptyYAMLMapping(mapping map[string]any) bool {
 	for _, value := range mapping {
 		nested, ok := value.(map[string]any)
@@ -488,7 +486,6 @@ func readGooseConfig(file string) (*yaml.Node, *yaml.Node, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, err
 	}
-	// A CRLF head comment would come back followed by a blank line.
 	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	root := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
