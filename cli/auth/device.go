@@ -58,15 +58,9 @@ type AuthErrorResponse struct {
 // Device login polls for the browser confirmation every interval, for up to
 // three minutes, which gives users time to review and confirm the login.
 var (
-	devicePollInterval = 3 * time.Second
-	devicePollAttempts = 61
-	// Without a terminal, bl login does not wait: an agent's shell often shows
-	// output only once the command ends, so the URL would arrive after the wait.
-	// It checks once, keeps the login pending, and the next bl login resumes it,
-	// checking for up to deviceResumeAttempts intervals.
+	devicePollInterval   = 3 * time.Second
+	devicePollAttempts   = 61
 	deviceResumeAttempts = 10
-	// pendingLoginLifetime is how long a pending login is kept when the server
-	// does not say when its code expires.
 	pendingLoginLifetime = 10 * time.Minute
 	// deviceRequestTimeout bounds the request that starts a login.
 	deviceRequestTimeout = 30 * time.Second
@@ -76,7 +70,6 @@ var (
 func LoginDevice(workspace string) {
 	err := LoginWithDevice(workspace)
 	if errors.Is(err, ErrLoginPending) {
-		// The URL and the step to resume are printed; it is not logged in yet.
 		core.Exit(1)
 	}
 	if err != nil {
@@ -97,8 +90,6 @@ func LoginWithDevice(workspace string) error {
 	defer cancel()
 	core.TrackCLILogin("started", nil)
 	err := loginWithDevice(ctx, workspace, core.IsTerminalInteractive())
-	// A pending login is neither a success nor a failure yet: the bl login
-	// that resumes it records how it ends.
 	if !errors.Is(err, ErrLoginPending) {
 		core.TrackCLILoginResult(ctx, err)
 	}
@@ -135,11 +126,6 @@ func loginWithDevice(ctx context.Context, workspace string, interactive bool) er
 	return nil
 }
 
-// waitForBrowserLogin opens the login page and waits in the terminal until the
-// user confirms it. A login started without a terminal, such as by bl setup in
-// a coding agent, is finished instead of starting another: the user may
-// already have confirmed it. With an empty workspace, it returns the
-// workspace that login was started for.
 func waitForBrowserLogin(ctx context.Context, workspace string) (blaxel.Credentials, string, error) {
 	if pending, ok := loadPendingLogin(time.Now()); ok {
 		if workspace == "" {
@@ -172,7 +158,6 @@ func waitForBrowserLogin(ctx context.Context, workspace string) (blaxel.Credenti
 	return creds, workspace, err
 }
 
-// handOffOutput is where a login without a terminal prints its steps and URL.
 type handOffOutput struct {
 	info func(string)
 	url  func(string)
@@ -180,22 +165,10 @@ type handOffOutput struct {
 
 var terminalOutput = handOffOutput{info: core.PrintInfo, url: core.Print}
 
-// HandOffLogin is the browser login without a terminal for bl setup. It
-// prints the login URL through say, checks once, and returns ErrLoginPending,
-// keeping the login pending for bl login to finish, instead of waiting for the
-// browser. A login an earlier run kept pending is checked once instead of
-// starting another. With an empty workspace, it returns the workspace the
-// pending login was started for.
 func HandOffLogin(ctx context.Context, workspace string, say func(string)) (blaxel.Credentials, string, error) {
 	return handOffBrowserLogin(ctx, workspace, 1, handOffOutput{info: say, url: say})
 }
 
-// handOffBrowserLogin is the browser login without a terminal, such as a
-// coding agent running bl login. It prints the login URL, checks once, and
-// returns ErrLoginPending instead of waiting, so the agent can show the URL;
-// the next bl login resumes the pending login, checking up to resumeAttempts
-// times, and finishes it once the user has confirmed. It returns the
-// workspace the pending login was started for when workspace is empty.
 func handOffBrowserLogin(ctx context.Context, workspace string, resumeAttempts int, say handOffOutput) (blaxel.Credentials, string, error) {
 	tokenURL := blaxel.BuildOAuthTokenURL()
 	if pending, ok := loadPendingLogin(time.Now()); ok {
@@ -257,7 +230,6 @@ func handOffBrowserLogin(ctx context.Context, workspace string, resumeAttempts i
 	return blaxel.Credentials{}, workspace, err
 }
 
-// resumeStep says how to finish a pending login.
 func resumeStep(workspace string, expires time.Time) string {
 	command := "bl login"
 	if workspace != "" {
@@ -425,13 +397,8 @@ func pollDeviceToken(ctx context.Context, url, deviceCode string, interval time.
 	return DeviceLoginFinalizeResponse{}, core.MarkExpectedError(errDeviceLoginTimeout, core.CLIErrorOperational)
 }
 
-// errDeviceLoginTimeout means the user had not confirmed the login when
-// pollDeviceToken stopped checking.
 var errDeviceLoginTimeout = errors.New("timed out waiting for confirmation in the browser")
 
-// deviceLoginRefusedError is the token endpoint's final answer that the
-// device login cannot be used (expired, denied or unknown). Other errors, such
-// as a cancel or a network failure, leave a pending login to resume.
 type deviceLoginRefusedError struct{ error }
 
 func (e deviceLoginRefusedError) Unwrap() error { return e.error }

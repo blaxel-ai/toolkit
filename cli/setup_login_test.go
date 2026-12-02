@@ -212,8 +212,6 @@ func TestSetupDeviceLoginTerminal(t *testing.T) {
 	}
 }
 
-// Without a terminal, setup prints the login URL, keeps the login pending and
-// finishes the rest instead of waiting; the next run, or bl login, resumes it.
 func TestSetupWithoutTerminalHandsOffLogin(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

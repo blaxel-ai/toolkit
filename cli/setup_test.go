@@ -223,8 +223,6 @@ func TestRunSetupLogsInOnlyWhenNeeded(t *testing.T) {
 	home := t.TempDir()
 	recorder := &setupRecorder{}
 	for _, env := range []map[string]string{{"CI": "true"}, {"BL_API_KEY": "key"}, {"BL_CLIENT_CREDENTIALS": "credentials"}, {installerEnv: "1"}} {
-		// Without a terminal: CI, credentials in the environment, or the
-		// installer, which runs bl login itself.
 		options := testSetupOptions(t, home, env, recorder)
 		options.yes = true
 		require.NoError(t, runSetup(context.Background(), options))

@@ -292,8 +292,6 @@ func TestDeviceLoginMessages(t *testing.T) {
 	}
 }
 
-// pendingLoginServer answers a device login whose token request stays pending
-// until confirmed is set, for an account with the workspace "solo".
 func pendingLoginServer(t *testing.T, confirmed *bool) (devices, tokens *int) {
 	t.Helper()
 	devices, tokens = new(int), new(int)
@@ -385,8 +383,6 @@ func TestLoginWithoutTerminalResumesTheNamedWorkspace(t *testing.T) {
 	assert.Equal(t, "solo", current.Workspace)
 }
 
-// A login handed off without a terminal (bl setup in a coding agent) is
-// finished by bl login in a terminal, not replaced by a new one.
 func TestLoginInTerminalFinishesThePendingLogin(t *testing.T) {
 	useCurrentWorkspace(t, "")
 	confirmed := false
@@ -418,7 +414,6 @@ func TestExpiredPendingLoginStartsOver(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist, "an expired pending login is removed")
 }
 
-// A pending login is finished only against the API it was started with.
 func TestPendingLoginForAnotherAPIStartsOver(t *testing.T) {
 	useCurrentWorkspace(t, "")
 	pending := pendingLogin{DeviceCode: "code", URL: "https://app.blaxel.ai/device", Expires: time.Now().Add(time.Minute), TokenURL: blaxel.BuildOAuthTokenURL()}
@@ -431,8 +426,6 @@ func TestPendingLoginForAnotherAPIStartsOver(t *testing.T) {
 	assert.False(t, ok, "a login started against another API is dropped")
 }
 
-// A cancel or a failed check after the URL is shown keeps the login pending,
-// since the user may be confirming it; only the server refusing it clears it.
 func TestHandOffKeepsThePendingLoginUntilRefused(t *testing.T) {
 	useCurrentWorkspace(t, "")
 	status := http.StatusBadGateway

@@ -10,21 +10,14 @@ import (
 	blaxel "github.com/blaxel-ai/sdk-go"
 )
 
-// ErrLoginPending means a login without a terminal printed its URL and
-// stopped before the user confirmed it. Running bl login again resumes it.
 var ErrLoginPending = errors.New("login pending: confirm it in the browser, then run bl login again")
 
-// pendingLogin is a device login started without a terminal and not yet
-// confirmed, kept so the next bl login resumes it instead of starting over.
 type pendingLogin struct {
 	DeviceCode string    `json:"device_code"`
 	URL        string    `json:"url"`
 	Workspace  string    `json:"workspace,omitempty"`
 	Expires    time.Time `json:"expires"`
-	// TokenURL is where the device code is redeemed. A login started against
-	// one API is never finished against another, such as one a project's
-	// BL_API_URL selects later.
-	TokenURL string `json:"token_url"`
+	TokenURL   string    `json:"token_url"`
 }
 
 func pendingLoginPath() (string, error) {
@@ -35,8 +28,6 @@ func pendingLoginPath() (string, error) {
 	return filepath.Join(home, ".blaxel", "pending-login.json"), nil
 }
 
-// loadPendingLogin returns the pending login, if one exists, has not expired
-// and was started against the API in use now.
 func loadPendingLogin(now time.Time) (pendingLogin, bool) {
 	path, err := pendingLoginPath()
 	if err != nil {

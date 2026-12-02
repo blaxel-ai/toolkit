@@ -27,9 +27,7 @@ const (
 	loginInstallEnv = "BL_INSTALL_LOGIN"
 	// trackingInstallEnv=false disables usage capture and setup's tracking choice.
 	trackingInstallEnv = "BL_INSTALL_TRACKING"
-	// installerEnv=1 is set by the installers, which start the login
-	// themselves without a terminal.
-	installerEnv = "BL_INSTALLER"
+	installerEnv       = "BL_INSTALLER"
 	// The installers describe what they already did, for the setup screens.
 	installerShellEnv  = "BL_INSTALLER_SHELL"
 	installerReloadEnv = "BL_INSTALLER_RELOAD"
@@ -238,11 +236,6 @@ func setupDeviceLogin(ctx context.Context, c *ui.Control, workspace string) (str
 	return saveSetupLogin(ctx, c, workspace, creds, true)
 }
 
-// setupHandOffLogin is the login without a terminal, such as a coding agent
-// running the installer: its shell often shows output only once setup ends,
-// so setup prints the login URL and leaves the login pending for bl login to
-// finish instead of waiting for the browser. A login an earlier run left
-// pending is checked once and finished when the user has confirmed it.
 func setupHandOffLogin(ctx context.Context, c *ui.Control, workspace string) (string, error) {
 	c.Progress("starting the browser login")
 	creds, workspace, err := auth.HandOffLogin(ctx, workspace, c.Note)
@@ -259,9 +252,6 @@ func setupHandOffLogin(ctx context.Context, c *ui.Control, workspace string) (st
 	return saveSetupLogin(ctx, c, workspace, creds, false)
 }
 
-// saveSetupLogin saves a confirmed login. Without a workspace, it waits for
-// the account to have one, then asks which one in a terminal, or picks one
-// without.
 func saveSetupLogin(ctx context.Context, c *ui.Control, workspace string, creds blaxel.Credentials, interactive bool) (string, error) {
 	if workspace == "" {
 		c.Progress("checking your workspaces")
@@ -292,18 +282,12 @@ func saveSetupLogin(ctx context.Context, c *ui.Control, workspace string, creds 
 	return workspace, auth.SaveDeviceLogin(workspace, creds)
 }
 
-// loginPending is the result of a login left for bl login to finish once the
-// user confirms it in the browser. The URL is shown and nothing failed, so it
-// counts as a skipped step.
 type loginPending struct{ command string }
 
 func (p loginPending) Error() string { return "pending · finish with " + p.command }
 
 func (loginPending) Is(target error) bool { return target == ui.ErrSkipped }
 
-// handOffOffered reports whether setup without a terminal starts the browser
-// login: not in CI, not when the environment holds credentials, and not under
-// the installer, which runs bl login itself after setup.
 func handOffOffered(env func(string) string) bool {
 	return !agentsetup.CIEnvironment(env) && env("BL_API_KEY") == "" && env("BL_CLIENT_CREDENTIALS") == "" && env(installerEnv) != "1"
 }
@@ -720,7 +704,6 @@ func setupTasks(options setupOptions, plan setupPlan, chosen map[string]bool, ou
 			core.TrackCLILogin("started", nil)
 			workspace, err := options.login(ctx, c, options.workspace)
 			// Esc skips this task by cancelling its context; quitting setup does too.
-			// A pending login has not ended: the bl login that finishes it records it.
 			if !errors.As(err, new(loginPending)) {
 				core.TrackCLILoginResult(ctx, err)
 			}
