@@ -260,6 +260,7 @@ func DeleteFn(resource *core.Resource, name string) error {
 	}
 
 	if err, ok := results[1].Interface().(error); ok && err != nil {
+		err = classifyDeleteResponseError(err)
 		fmt.Fprintln(os.Stderr, err)
 		return err
 	}
@@ -271,6 +272,21 @@ func DeleteFn(resource *core.Resource, name string) error {
 		fmt.Printf("Resource %s:%s deleted\n", resource.Kind, name)
 	}
 	return nil
+}
+
+// classifyDeleteResponseError marks an SDK delete failure as an expected
+// operational error when the classifier would otherwise treat it as an internal
+// defect. The shared SDK executor returns a bare, untyped error (e.g. "error
+// reading response body" / "error parsing response json", or a non-JSON content
+// type into a struct destination) when a response body cannot be read or parsed
+// — a transport/backend condition, not a CLI implementation bug. Typed causes
+// (an HTTP status via *blaxel.Error, a network error, or a cancelled/expired
+// context) already classify correctly and are returned unchanged.
+func classifyDeleteResponseError(err error) error {
+	if err == nil || core.IsExpectedCLIError(err) {
+		return err
+	}
+	return core.MarkExpectedError(err, core.CLIErrorOperational)
 }
 
 type deleteEntry struct {
