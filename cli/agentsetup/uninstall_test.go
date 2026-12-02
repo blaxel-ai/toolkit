@@ -145,6 +145,10 @@ func TestUninstallKeepsChangedEntries(t *testing.T) {
 		{"hosted with query", "cursor", `{"mcpServers":{"blaxel":{"url":"https://api.blaxel.ai/v0/mcp?workspace=prod"}}}`},
 		{"docs on desktop", "claude-desktop", `{"mcpServers":{"blaxel-docs":{"url":"https://docs.blaxel.ai/mcp"}}}`},
 		{"TOML extra key", "codex", "[mcp_servers.blaxel]\ncommand = \"/opt/blaxel/bin/bl\"\nargs = [\"mcp\"]\nstartup_timeout_sec = 30\n"},
+		{"TOML inline table", "codex", "mcp_servers = { blaxel = { command = \"/opt/blaxel/bin/bl\", args = [\"mcp\"] } }\n"},
+		{"TOML inline entry", "codex", "[mcp_servers]\nblaxel = { command = \"/opt/blaxel/bin/bl\", args = [\"mcp\"] }\n"},
+		{"TOML dotted keys", "codex", "mcp_servers.blaxel.command = \"/opt/blaxel/bin/bl\"\nmcp_servers.blaxel.args = [\"mcp\"]\n"},
+		{"TOML subtable", "codex", "[mcp_servers.blaxel]\ncommand = \"/opt/blaxel/bin/bl\"\nargs = [\"mcp\"]\n\n[mcp_servers.blaxel.env]\n"},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			var commands []fakeCommand

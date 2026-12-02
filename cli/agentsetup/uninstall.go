@@ -105,7 +105,7 @@ func (p *UninstallPlan) addMCP(ctx context.Context, e MCPEnv) {
 			entry := target.Entry(e, name)
 			switch {
 			case entry == nil:
-			case blaxelMCPEntry(ctx, target, name, entry):
+			case blaxelMCPEntry(ctx, target, name, entry) && target.removes(e, name):
 				names = append(names, name)
 			default:
 				p.Keep = append(p.Keep, UninstallItem{Group: UninstallGroupMCP, Path: file,
@@ -123,7 +123,7 @@ func (p *UninstallPlan) addMCP(ctx context.Context, e MCPEnv) {
 					if entry == nil {
 						continue
 					}
-					if !blaxelMCPEntry(ctx, target, name, entry) {
+					if !blaxelMCPEntry(ctx, target, name, entry) || !target.removes(e, name) {
 						problems = append(problems, fmt.Errorf("%s %w", name, errChangedSincePlan))
 					} else if err := target.remove(ctx, e, name); err != nil {
 						problems = append(problems, fmt.Errorf("%s: %w", name, err))

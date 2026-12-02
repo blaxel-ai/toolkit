@@ -239,7 +239,8 @@ type MCPTarget struct {
 	// write adds the server, replacing the existing entry when replace is set.
 	write func(ctx context.Context, e MCPEnv, server MCPServer, replace bool) error
 	// remove deletes the entry with that name, for bl uninstall.
-	remove func(ctx context.Context, e MCPEnv, name string) error
+	remove    func(ctx context.Context, e MCPEnv, name string) error
+	removable func(e MCPEnv, name string) bool
 	// hasPlugin reports whether the Blaxel plugin is installed in this agent,
 	// and pluginDirs where its files are.
 	hasPlugin  func(MCPEnv) bool
@@ -278,6 +279,10 @@ func (t MCPTarget) PluginServes(e MCPEnv) bool {
 
 // Takes reports whether the target can run the server.
 func (t MCPTarget) Takes(server MCPServer) bool { return server.local() || !t.localOnly }
+
+func (t MCPTarget) removes(e MCPEnv, name string) bool {
+	return t.removable == nil || t.removable(e, name)
+}
 
 type mcpChange int
 
@@ -480,6 +485,14 @@ var MCPTargets = map[string]MCPTarget{
 		},
 		remove: func(_ context.Context, e MCPEnv, name string) error {
 			return removeCodexMCPServer(e.Home, codexConfigFile(e), name)
+		},
+		removable: func(e MCPEnv, name string) bool {
+			data, err := os.ReadFile(codexConfigFile(e))
+			if err != nil {
+				return false
+			}
+			_, err = codexConfigWithout(data, name)
+			return err == nil
 		},
 		hasPlugin: func(e MCPEnv) bool {
 			var config struct {
@@ -796,10 +809,21 @@ func removeCodexMCPServer(home, file, name string) error {
 	if err != nil {
 		return err
 	}
+	updated, err := codexConfigWithout(data, name)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(updated) == "" {
+		return removeMCPConfigFile(home, file, []byte(updated))
+	}
+	return writeConfigFile(file, []byte(updated))
+}
+
+func codexConfigWithout(data []byte, name string) (string, error) {
 	lines := strings.SplitAfter(string(data), "\n")
 	start, end := codexServerTableLines(lines, name)
 	if start < 0 {
-		return fmt.Errorf("%s is not an [mcp_servers.%s] table; remove it yourself", name, name)
+		return "", fmt.Errorf("%s is not an [mcp_servers.%s] table; remove it yourself", name, name)
 	}
 	if end == len(lines) {
 		for start > 0 && strings.TrimSpace(lines[start-1]) == "" {
@@ -811,15 +835,12 @@ func removeCodexMCPServer(home, file, name string) error {
 		MCPServers map[string]any `toml:"mcp_servers"`
 	}
 	if _, err := toml.Decode(updated, &config); err != nil {
-		return fmt.Errorf("cannot remove the [mcp_servers.%s] table: %w", name, err)
+		return "", fmt.Errorf("cannot remove the [mcp_servers.%s] table: %w", name, err)
 	}
 	if _, ok := config.MCPServers[name]; ok {
-		return fmt.Errorf("cannot remove the [mcp_servers.%s] table: more of it is set elsewhere", name)
+		return "", fmt.Errorf("cannot remove the [mcp_servers.%s] table: more of it is set elsewhere", name)
 	}
-	if strings.TrimSpace(updated) == "" {
-		return removeMCPConfigFile(home, file, []byte(updated))
-	}
-	return writeConfigFile(file, []byte(updated))
+	return updated, nil
 }
 
 var codexInlineMCPServers = regexp.MustCompile(`(?m)^[ \t]*(mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=`)
