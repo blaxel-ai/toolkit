@@ -156,7 +156,6 @@ func TestEnvironmentCredentials(t *testing.T) {
 	assert.Equal(t, blaxel.Credentials{APIKey: "key"}, environmentCredentials(getenv), "BL_API_KEY comes first, as in the SDK")
 }
 
-// bl token and bl drive read credentials the same way as bl connect.
 func TestWorkspaceCredentialsFallsBackToTheEnvironment(t *testing.T) {
 	previousLoader := loadStoredCredentials
 	t.Cleanup(func() { loadStoredCredentials = previousLoader })

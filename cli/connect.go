@@ -142,9 +142,6 @@ Examples:
 
 var loadStoredCredentials = blaxel.LoadCredentials
 
-// workspaceCredentials is the stored login for the workspace or, like the API
-// client behind bl get and bl apply, BL_API_KEY or BL_CLIENT_CREDENTIALS when
-// the workspace has none.
 func workspaceCredentials(workspace string) (blaxel.Credentials, error) {
 	credentials, err := loadStoredCredentials(workspace)
 	if err != nil {
@@ -156,9 +153,6 @@ func workspaceCredentials(workspace string) (blaxel.Credentials, error) {
 	return credentials, nil
 }
 
-// sandboxAuthentication is the selected workspace (-w, BL_WORKSPACE, or the
-// current context) and a bearer token for its sandboxes, for bl connect and
-// bl drive.
 func sandboxAuthentication(ctx context.Context) (string, string, error) {
 	workspace := core.GetWorkspace()
 	if workspace == "" {
@@ -178,8 +172,6 @@ func sandboxAuthentication(ctx context.Context) (string, string, error) {
 	return workspace, token, nil
 }
 
-// environmentCredentials are the credentials set in BL_API_KEY, else
-// BL_CLIENT_CREDENTIALS, or none.
 func environmentCredentials(getenv func(string) string) blaxel.Credentials {
 	if key := strings.TrimSpace(getenv("BL_API_KEY")); key != "" {
 		return blaxel.Credentials{APIKey: key}
