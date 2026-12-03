@@ -469,7 +469,7 @@ func TestReplaceCodexMCPServerKeepsTheCommentAboveTheNextTable(t *testing.T) {
 	github := "# my GitHub server\n[mcp_servers.github]\nurl = \"https://example.com/mcp\"\n"
 	writeTestFile(t, file, "[mcp_servers.blaxel]\nurl = \"https://api.blaxel.ai/v0/mcp\"\n\n"+github)
 	require.NoError(t, replaceCodexMCPServer(file, testResourceServer))
-	assert.Equal(t, "[mcp_servers.blaxel]\ncommand = \"/opt/blaxel/bin/bl\"\nargs = [\"mcp\"]\n\n"+github, readTestFile(t, file))
+	assert.Equal(t, "[mcp_servers.blaxel] # Added by bl setup. Remove with: bl uninstall\ncommand = \"/opt/blaxel/bin/bl\"\nargs = [\"mcp\"]\n\n"+github, readTestFile(t, file))
 }
 
 func TestMCPAgentResultText(t *testing.T) {
