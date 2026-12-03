@@ -42,14 +42,11 @@ func planMCPUninstall(t *testing.T, e MCPEnv) UninstallPlan {
 	plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true})
 	require.NoError(t, err)
 	if n := len(plan.Remove); n > 0 {
-		require.Equal(t, holdItem(e.Home), plan.Remove[n-1])
+		require.True(t, isHoldItem(plan.Remove[n-1]))
+	require.Equal(t, skillsUpdateStatePath(e.Home), plan.Remove[n-1].Path)
 		plan.Remove = plan.Remove[:n-1]
 	}
 	return plan
-}
-
-func holdItem(home string) UninstallItem {
-	return UninstallItem{Group: UninstallGroupHold, Path: skillsUpdateStatePath(home), Detail: "off until bl setup"}
 }
 
 func runUninstallPlan(t *testing.T, plan UninstallPlan) {
@@ -245,10 +242,11 @@ func TestUninstallRechecksBeforeRemoving(t *testing.T) {
 	writeTestFile(t, target.File(e), changed)
 	items, err := plan.Run(context.Background())
 	require.NoError(t, err)
-	require.Len(t, items, 1, "nothing was removed, so updates are not held")
+	require.Len(t, items, 2)
 	require.ErrorIs(t, items[0].Err, errChangedSincePlan)
+	require.NoError(t, items[1].Err)
 	assert.Equal(t, changed, readTestFile(t, target.File(e)))
-	assert.False(t, HeldByUninstall(e.Home))
+	assert.True(t, HeldByUninstall(e.Home), "the hold goes in before any removal")
 }
 
 func TestUninstallKeepsASkillEditedAfterThePlan(t *testing.T) {
@@ -407,7 +405,7 @@ func TestUninstallHoldsUpdatesOnlyWhenItRemovesSomething(t *testing.T) {
 	require.NoError(t, WriteSkillsUpdateState(home, state))
 	plan, err = PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, SkipMCP: true})
 	require.NoError(t, err)
-	assert.Equal(t, holdItem(home), plan.Remove[len(plan.Remove)-1])
+	assert.True(t, isHoldItem(plan.Remove[len(plan.Remove)-1]))
 	runUninstallPlan(t, plan)
 	held, err := ReadSkillsUpdateState(home)
 	require.NoError(t, err)

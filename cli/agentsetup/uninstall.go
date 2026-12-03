@@ -31,8 +31,7 @@ const (
 type UninstallPlan struct {
 	Remove, Keep []UninstallItem
 
-	home   string
-	skills bool
+	home string
 }
 
 type UninstallOptions struct {
@@ -52,40 +51,35 @@ func PlanUninstall(ctx context.Context, options UninstallOptions) (UninstallPlan
 	if !options.SkipMCP {
 		plan.addMCP(ctx, options.MCP)
 	}
-	if len(plan.Remove) > 0 && !HeldByUninstall(options.Home) {
-		plan.Remove = append(plan.Remove, UninstallItem{Group: UninstallGroupHold, Path: skillsUpdateStatePath(options.Home), Detail: "off until bl setup"})
+	if home := options.Home; len(plan.Remove) > 0 && !HeldByUninstall(home) {
+		plan.Remove = append(plan.Remove, UninstallItem{Group: UninstallGroupHold, Path: skillsUpdateStatePath(home), Detail: "off until bl setup",
+			apply: func(context.Context) error {
+				return changeLockedSkillsUpdateState(home, func(state *SkillsUpdateState) { state.Uninstalled = true })
+			}})
 	}
 	return plan, nil
 }
 
+func isHoldItem(item UninstallItem) bool {
+	return item.Group == UninstallGroupHold
+}
+
 func (p UninstallPlan) Run(ctx context.Context) ([]UninstallItem, error) {
 	items := slices.Clone(p.Remove)
-	hold := len(items) > 0 && items[len(items)-1].Group == UninstallGroupHold
-	removals := items
-	if hold {
-		removals = items[:len(items)-1]
-	}
-	run := func() error {
-		for i := range removals {
-			removals[i].Err = removals[i].apply(ctx)
-		}
-		return nil
-	}
-	if p.skills {
-		if err := withSkillsUpdateLock(ctx, p.home, true, run); err != nil {
-			return items, err
-		}
-	} else {
-		_ = run()
-	}
-	if !hold {
+	if len(items) == 0 {
 		return items, nil
 	}
-	if !slices.ContainsFunc(removals, func(item UninstallItem) bool { return item.Err == nil }) {
-		return removals, nil
-	}
-	items[len(items)-1].Err = holdUninstalled(ctx, p.home, true)
-	return items, nil
+	return items, withSkillsUpdateLock(ctx, p.home, true, func() error {
+		if hold := slices.IndexFunc(items, isHoldItem); hold >= 0 {
+			items[hold].Err = items[hold].apply(ctx)
+		}
+		for i := range items {
+			if !isHoldItem(items[i]) {
+				items[i].Err = items[i].apply(ctx)
+			}
+		}
+		return nil
+	})
 }
 
 var errChangedSincePlan = errors.New("changed since the plan; left as it is")
@@ -284,7 +278,6 @@ func (p *UninstallPlan) addSkills(home string, env func(string) string) error {
 			}})
 	}
 	p.Remove, p.Keep = append(p.Remove, remove...), append(p.Keep, kept...)
-	p.skills = len(remove) > 0
 	return nil
 }
 

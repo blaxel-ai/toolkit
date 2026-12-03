@@ -332,28 +332,28 @@ func HeldByUninstall(home string) bool {
 	return err == nil && state.Uninstalled
 }
 
-func holdUninstalled(ctx context.Context, home string, held bool) error {
-	return changeSkillsUpdateState(ctx, home, func(state *SkillsUpdateState) {
-		state.Uninstalled = held
-	})
-}
-
 func LiftUninstallHold(ctx context.Context, home string) error {
 	if !HeldByUninstall(home) {
 		return nil
 	}
-	return holdUninstalled(ctx, home, false)
+	return changeSkillsUpdateState(ctx, home, func(state *SkillsUpdateState) {
+		state.Uninstalled = false
+	})
 }
 
 func changeSkillsUpdateState(ctx context.Context, home string, change func(*SkillsUpdateState)) error {
 	ctx, cancel := context.WithTimeout(ctx, skillsUpdateTimeout)
 	defer cancel()
 	return withSkillsUpdateLock(ctx, home, true, func() error {
-		state, err := ReadSkillsUpdateState(home)
-		if err != nil {
-			return err
-		}
-		change(&state)
-		return WriteSkillsUpdateState(home, state)
+		return changeLockedSkillsUpdateState(home, change)
 	})
+}
+
+func changeLockedSkillsUpdateState(home string, change func(*SkillsUpdateState)) error {
+	state, err := ReadSkillsUpdateState(home)
+	if err != nil {
+		return err
+	}
+	change(&state)
+	return WriteSkillsUpdateState(home, state)
 }
