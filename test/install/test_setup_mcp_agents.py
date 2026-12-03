@@ -150,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix="bl-setup-goose-") as temp:
     file = home / relative
     file.parent.mkdir(parents=True)
     original = "# keep my settings\ntheme: dark # keep my theme\nextensions:\n  other:\n    name: other\n    type: stdio\n    cmd: my-server\n    enabled: false\n"
-    file.write_text(original, encoding="utf-8")
+    file.write_text(original, encoding="utf-8", newline="\n")
     result = setup(home)
     assert result.returncode == 0, result.stdout + result.stderr
     written = file.read_text(encoding="utf-8")

@@ -23,15 +23,13 @@ type UninstallItem struct {
 }
 
 const (
-	UninstallGroupMCP        = "MCP servers"
-	UninstallGroupMCPUpdates = "MCP updates"
-	UninstallGroupSkills     = "Skills"
-	UninstallGroupUpdates    = "Skills updates"
+	UninstallGroupMCP    = "MCP servers"
+	UninstallGroupSkills = "Skills"
+	UninstallGroupHold   = "Automatic updates"
 )
 
 type UninstallPlan struct {
-	Remove, Keep                    []UninstallItem
-	AutoUpdateOff, MCPAutoUpdateOff bool
+	Remove, Keep []UninstallItem
 
 	home   string
 	skills bool
@@ -54,22 +52,40 @@ func PlanUninstall(ctx context.Context, options UninstallOptions) (UninstallPlan
 	if !options.SkipMCP {
 		plan.addMCP(ctx, options.MCP)
 	}
+	if len(plan.Remove) > 0 && !HeldByUninstall(options.Home) {
+		plan.Remove = append(plan.Remove, UninstallItem{Group: UninstallGroupHold, Path: skillsUpdateStatePath(options.Home), Detail: "off until bl setup"})
+	}
 	return plan, nil
 }
 
 func (p UninstallPlan) Run(ctx context.Context) ([]UninstallItem, error) {
-	items := make([]UninstallItem, len(p.Remove))
-	copy(items, p.Remove)
+	items := slices.Clone(p.Remove)
+	hold := len(items) > 0 && items[len(items)-1].Group == UninstallGroupHold
+	removals := items
+	if hold {
+		removals = items[:len(items)-1]
+	}
 	run := func() error {
-		for i := range items {
-			items[i].Err = items[i].apply(ctx)
+		for i := range removals {
+			removals[i].Err = removals[i].apply(ctx)
 		}
 		return nil
 	}
-	if !p.skills {
-		return items, run()
+	if p.skills {
+		if err := withSkillsUpdateLock(ctx, p.home, true, run); err != nil {
+			return items, err
+		}
+	} else {
+		_ = run()
 	}
-	return items, withSkillsUpdateLock(ctx, p.home, true, run)
+	if !hold {
+		return items, nil
+	}
+	if !slices.ContainsFunc(removals, func(item UninstallItem) bool { return item.Err == nil }) {
+		return removals, nil
+	}
+	items[len(items)-1].Err = holdUninstalled(ctx, p.home, true)
+	return items, nil
 }
 
 var errChangedSincePlan = errors.New("changed since the plan; left as it is")
@@ -114,11 +130,6 @@ func (p *UninstallPlan) addMCP(ctx context.Context, e MCPEnv) {
 				}
 				return errors.Join(problems...)
 			}})
-	}
-	if home := p.home; !mcpAutoUpdateSavedOff(home) {
-		p.MCPAutoUpdateOff = true
-		p.Remove = append(p.Remove, UninstallItem{Group: UninstallGroupMCPUpdates, Path: mcpSetupStatePath(home), Detail: "automatic updates off",
-			apply: func(context.Context) error { return SetMCPAutoUpdate(home, false) }})
 	}
 }
 
@@ -271,16 +282,6 @@ func (p *UninstallPlan) addSkills(home string, env func(string) string) error {
 				})
 				return removeSkillsLockEntries(lockFile, gone)
 			}})
-	}
-	off := SkillsUpdateState{Uninstalled: true}
-	state, stateErr := ReadSkillsUpdateState(home)
-	if stateErr == nil {
-		off.AutoUpdate = state.AutoUpdate
-	}
-	if stateErr != nil || !reflect.DeepEqual(state, off) {
-		p.AutoUpdateOff = off.AutoUpdate == nil || *off.AutoUpdate
-		remove = append(remove, UninstallItem{Group: UninstallGroupUpdates, Path: skillsUpdateStatePath(home), Detail: "automatic updates off",
-			apply: func(context.Context) error { return WriteSkillsUpdateState(home, off) }})
 	}
 	p.Remove, p.Keep = append(p.Remove, remove...), append(p.Keep, kept...)
 	p.skills = len(remove) > 0

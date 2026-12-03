@@ -302,7 +302,7 @@ func openclawMCPTarget() MCPTarget {
 				return err
 			}
 			root[findJSONMember(root, "mcp")].value = updated
-			return writeJSONConfig(e.Home, openclawConfigFile(e), root)
+			return writeJSONConfig(openclawConfigFile(e), root)
 		},
 	}
 }
@@ -447,10 +447,6 @@ func gooseMCPTarget() MCPTarget {
 			if err != nil {
 				return err
 			}
-			var config map[string]any
-			if !bytes.Contains(data, []byte("#")) && yaml.Unmarshal(data, &config) == nil && emptyYAMLMapping(config) {
-				return removeMCPConfigFile(e.Home, file(e), data)
-			}
 			return writeConfigFile(file(e), data)
 		},
 	}
@@ -469,16 +465,6 @@ func encodeGooseConfig(root *yaml.Node) ([]byte, error) {
 	return data.Bytes(), nil
 }
 
-func emptyYAMLMapping(mapping map[string]any) bool {
-	for _, value := range mapping {
-		nested, ok := value.(map[string]any)
-		if !ok || !emptyYAMLMapping(nested) {
-			return false
-		}
-	}
-	return true
-}
-
 // readGooseConfig keeps YAML nodes so unrelated entries and comments survive.
 // Unsupported shapes are left alone, rather than rewriting ambiguous YAML.
 func readGooseConfig(file string) (*yaml.Node, *yaml.Node, error) {
@@ -486,7 +472,6 @@ func readGooseConfig(file string) (*yaml.Node, *yaml.Node, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, err
 	}
-	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	root := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
 	if len(bytes.TrimSpace(data)) > 0 {

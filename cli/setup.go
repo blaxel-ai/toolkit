@@ -27,7 +27,6 @@ const (
 	loginInstallEnv = "BL_INSTALL_LOGIN"
 	// trackingInstallEnv=false disables usage capture and setup's tracking choice.
 	trackingInstallEnv = "BL_INSTALL_TRACKING"
-	installerEnv       = "BL_INSTALLER"
 	// The installers describe what they already did, for the setup screens.
 	installerShellEnv  = "BL_INSTALLER_SHELL"
 	installerReloadEnv = "BL_INSTALLER_RELOAD"
@@ -354,30 +353,7 @@ func skillsAgentIDs() []string {
 
 // setupOffers reports whether setup offers the skills and the MCP servers.
 func setupOffers(options setupOptions) (skills, mcp bool) {
-	heldSkills, heldMCP := uninstallHeldBack(options)
-	return !options.skipSkills && !envDisabled(options.env, agentsetup.SkillsInstallEnv) && !heldSkills,
-		!options.skipMCP && !envDisabled(options.env, mcpInstallEnv) && !heldMCP
-}
-
-func uninstallHeldBack(options setupOptions) (skills, mcp bool) {
-	if options.env(installerEnv) != "1" {
-		return false, false
-	}
-	skills = !options.skipSkills && !envDisabled(options.env, agentsetup.SkillsInstallEnv) && agentsetup.SkillsAutoUpdateOffByUninstall(options.home)
-	mcp = !options.skipMCP && !envDisabled(options.env, mcpInstallEnv) && agentsetup.MCPAutoUpdateOff(options.home)
-	return skills, mcp
-}
-
-func uninstallHeldBackLabel(options setupOptions) string {
-	switch skills, mcp := uninstallHeldBack(options); {
-	case skills && mcp:
-		return "skills and MCP servers"
-	case skills:
-		return "skills"
-	case mcp:
-		return "MCP servers"
-	}
-	return ""
+	return !options.skipSkills && !envDisabled(options.env, agentsetup.SkillsInstallEnv), !options.skipMCP && !envDisabled(options.env, mcpInstallEnv)
 }
 
 // setupItems is the plan the user sees. Everything new is selected, and what
@@ -399,11 +375,7 @@ func setupItems(options setupOptions, plan setupPlan) []*ui.Item {
 			capabilities = "skills · MCP"
 		}
 		if status.complete(offerSkills, offerMCP) {
-			done := "set up · " + capabilities
-			if !status.skills && len(status.has) == 0 && uninstallHeldBackLabel(options) != "" {
-				done = "removed by bl uninstall"
-			}
-			agentItems = append(agentItems, &ui.Item{ID: "agent:" + agent.ID, Label: agent.Name, Done: done})
+			agentItems = append(agentItems, &ui.Item{ID: "agent:" + agent.ID, Label: agent.Name, Done: "set up · " + capabilities})
 			for _, name := range status.has {
 				present[name]++
 			}
@@ -547,7 +519,7 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 		Tasks:    func(chosen map[string]bool) []ui.Task { return setupTasks(options, plan, chosen, outcome) },
 	}
 	var chosen map[string]bool
-	var skillsAdded, mcpAdded bool
+	var restored bool
 	setup.Summary = func(results map[string]ui.Result) ui.Summary {
 		chosen = map[string]bool{}
 		for _, item := range setup.Items {
@@ -571,8 +543,7 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 				break
 			}
 		}
-		skillsAdded = chosen["skills"] && !failed("skills")
-		mcpAdded = (chosen["mcp"] || chosen["docs"]) && !slices.ContainsFunc(ids, func(id string) bool {
+		restored = (chosen["skills"] || chosen["mcp"] || chosen["docs"]) && !failed("skills") && !slices.ContainsFunc(ids, func(id string) bool {
 			return strings.HasPrefix(id, "mcp:") && failed(id)
 		})
 		return setupSummary(options, plan, chosen, results, outcome)
@@ -586,14 +557,9 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 	if err != nil {
 		return err
 	}
-	if mcpAdded {
-		if err := agentsetup.SetMCPAutoUpdate(options.home, true); err != nil {
-			_, _ = fmt.Fprintf(options.out, "  Could not turn automatic MCP updates back on: %v\n", err)
-		}
-	}
-	if skillsAdded {
-		if err := agentsetup.ResumeSkillsAutoUpdate(ctx, options.home); err != nil {
-			_, _ = fmt.Fprintf(options.out, "  Could not turn automatic skills updates back on: %v\n", err)
+	if restored {
+		if err := agentsetup.LiftUninstallHold(ctx, options.home); err != nil {
+			_, _ = fmt.Fprintf(options.out, "  Could not turn automatic updates back on: %v\n", err)
 		}
 	}
 	if summary.Problems > 0 {
@@ -738,9 +704,6 @@ func setupSummary(options setupOptions, plan setupPlan, chosen map[string]bool, 
 		status := plan.status[agent.ID]
 		_, ran := results["mcp:"+agent.ID]
 		if offerSkills, offerMCP := setupOffers(options); !ran && status.complete(offerSkills, offerMCP) {
-			if !status.skills && len(status.has) == 0 {
-				continue
-			}
 			parts = append(parts, "already set up")
 			if !status.noSkills {
 				parts = append(parts, "skills")
@@ -777,11 +740,6 @@ func setupSummary(options setupOptions, plan setupPlan, chosen map[string]bool, 
 		summary.Lines = append(summary.Lines, ui.Line{Label: "Agent skills", Detail: setupError(skillsFailed), Failed: true})
 	case len(agents) == 0 && chosen["skills"]:
 		summary.Lines = append(summary.Lines, ui.Line{Label: "Agent skills", Detail: "~/.agents/skills"})
-	}
-	agentLines := len(summary.Lines)
-	held := uninstallHeldBackLabel(options)
-	if held != "" {
-		summary.Lines = append(summary.Lines, ui.Line{Label: "Not added", Detail: held + " stay removed after bl uninstall"})
 	}
 	if len(outcome.preserved) > 0 {
 		detail := "links and contents unchanged"
@@ -840,14 +798,8 @@ func setupSummary(options setupOptions, plan setupPlan, chosen map[string]bool, 
 		summary.Next = append(summary.Next, [2]string{"bl login", "log in to Blaxel"})
 	}
 	// The agents sign in through bl mcp with the bl login: no sign-in each.
-	if agentLines > 0 && len(agents) > 0 {
+	if len(summary.Lines) > 0 && len(agents) > 0 {
 		summary.Next = append(summary.Next, [2]string{"Restart your agents", `and ask: "Create a Blaxel sandbox"`})
-	}
-	if agentLines > 0 && len(agents) > 0 || chosen["skills"] {
-		summary.Next = append(summary.Next, [2]string{"bl uninstall", "undo this setup"})
-	}
-	if held != "" {
-		summary.Next = append(summary.Next, [2]string{"bl setup", "add the " + held + " back"})
 	}
 	if summary.Problems > 0 {
 		summary.Next = append(summary.Next, [2]string{"bl setup", "try again"})
@@ -916,7 +868,7 @@ func runSetupRefresh(ctx context.Context, options setupOptions) {
 	if state, err := agentsetup.ReadSkillsUpdateState(options.home); err != nil || agentsetup.SkillsUpdateDisabled(state, options.env) != "" {
 		skills = false
 	}
-	if agentsetup.MCPAutoUpdateOff(options.home) {
+	if agentsetup.HeldByUninstall(options.home) {
 		mcp = false
 	}
 	skills = skills && !options.skipSkills

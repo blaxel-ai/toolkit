@@ -327,18 +327,22 @@ func SetSkillsAutoUpdate(ctx context.Context, enabled bool) error {
 	})
 }
 
-func SkillsAutoUpdateOffByUninstall(home string) bool {
+func HeldByUninstall(home string) bool {
 	state, err := ReadSkillsUpdateState(home)
 	return err == nil && state.Uninstalled
 }
 
-func ResumeSkillsAutoUpdate(ctx context.Context, home string) error {
-	if !SkillsAutoUpdateOffByUninstall(home) {
+func holdUninstalled(ctx context.Context, home string, held bool) error {
+	return changeSkillsUpdateState(ctx, home, func(state *SkillsUpdateState) {
+		state.Uninstalled = held
+	})
+}
+
+func LiftUninstallHold(ctx context.Context, home string) error {
+	if !HeldByUninstall(home) {
 		return nil
 	}
-	return changeSkillsUpdateState(ctx, home, func(state *SkillsUpdateState) {
-		state.Uninstalled = false
-	})
+	return holdUninstalled(ctx, home, false)
 }
 
 func changeSkillsUpdateState(ctx context.Context, home string, change func(*SkillsUpdateState)) error {

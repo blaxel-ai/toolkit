@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -28,8 +27,9 @@ type uninstallOptions struct {
 	mcp                              agentsetup.MCPEnv
 	in                               io.Reader
 	out                              io.Writer
-	cli                              agentsetup.CLIInstall
 }
+
+const uninstallDocsURL = "https://docs.blaxel.ai/cli-reference/commands/bl_uninstall"
 
 var errUninstallIncomplete = errors.New("uninstall incomplete")
 
@@ -39,23 +39,28 @@ func UninstallCmd() *cobra.Command {
 		Use:   "uninstall",
 		Short: "Remove the skills and MCP servers bl setup added to coding agents",
 		Long: `Undo bl setup: remove the Blaxel agent skills and MCP servers that bl setup,
-bl skills and bl mcp added to the coding agents on this machine, and turn off
-their automatic updates, so CLI upgrades and the install scripts do not add
-them back.
+bl skills and bl mcp added to the coding agents on this machine. Once anything
+is removed, CLI upgrades and the install scripts leave the skills and MCP
+servers out, and automatic skills updates stay off, until you run bl setup.
 
 Only what Blaxel wrote and nobody changed since is removed. MCP server entries
 you configured or edited yourself, skills you edited, and skills managed by
-another tool (a link in ~/.agents/skills) are kept, and listed. A configuration
-file that setup created and that is empty afterwards is deleted.
+another tool (a link in ~/.agents/skills) are kept, and listed.
 
 In a terminal, uninstall lists what it removes and asks first; --yes removes it
 without asking. Without a terminal and without --yes, it only lists it.
 --dry-run lists it and changes nothing.
 
-Uninstall never deletes the running bl. It ends with the commands that remove
-the CLI for the way it was installed (Homebrew, the install script, or
-install.ps1 on Windows). If you keep bl, bl setup adds the skills and MCP
-servers back and turns their automatic updates on again.`,
+Uninstall never deletes bl itself. To remove the CLI too, undo the way it was
+installed, then delete ~/.blaxel, which holds your logins and settings:
+
+` + "```" + `
+Homebrew     brew uninstall blaxel
+install.sh   rm ~/.local/bin/bl ~/.local/bin/blaxel, then delete the lines
+             under "# Added by the Blaxel installer" in your shell profile
+install.ps1  Remove-Item -Recurse $env:LOCALAPPDATA\blaxel, then take that
+             folder off your user Path
+` + "```" + ``,
 		Example: `  # See what would be removed, without changing anything
   bl uninstall --dry-run
 
@@ -72,12 +77,10 @@ servers back and turns their automatic updates on again.`,
 			if err != nil {
 				return err
 			}
-			executable, _ := os.Executable()
 			options.home, options.env = home, os.Getenv
 			options.mcp = agentsetup.NewMCPEnv(home)
 			options.interactive = core.IsTerminalInteractive()
 			options.in, options.out = os.Stdin, cmd.OutOrStdout()
-			options.cli = agentsetup.CLIInstall{Executable: executable, Home: home, GOOS: runtime.GOOS, Env: os.Getenv, Sudo: needsSudoForPath}
 			err = runUninstall(cmd.Context(), options)
 			if errors.Is(err, errUninstallIncomplete) {
 				core.Exit(1)
@@ -87,7 +90,7 @@ servers back and turns their automatic updates on again.`,
 	}
 	cmd.Flags().BoolVarP(&options.yes, "yes", "y", false, "Remove without asking")
 	cmd.Flags().BoolVar(&options.dryRun, "dry-run", false, "List what would be removed and change nothing")
-	cmd.Flags().BoolVar(&options.skipSkills, "skip-skills", false, "Keep the Blaxel agent skills and automatic skills updates")
+	cmd.Flags().BoolVar(&options.skipSkills, "skip-skills", false, "Keep the Blaxel agent skills")
 	cmd.Flags().BoolVar(&options.skipMCP, "skip-mcp", false, "Keep the Blaxel MCP servers")
 	return cmd
 }
@@ -103,19 +106,16 @@ func runUninstall(ctx context.Context, options uninstallOptions) error {
 	if len(plan.Remove) == 0 {
 		_, _ = fmt.Fprintln(out, "Nothing to remove: no Blaxel skills or MCP servers from bl setup were found.")
 		printUninstallKept(out, options.home, plan.Keep)
-		printCLIRemoval(out, options)
+		printCLIRemoval(out)
 		return nil
 	}
-	mcp := slices.ContainsFunc(plan.Remove, func(item agentsetup.UninstallItem) bool {
-		return item.Group == agentsetup.UninstallGroupMCP || item.Group == agentsetup.UninstallGroupMCPUpdates
-	})
 	_, _ = fmt.Fprintln(out, "bl uninstall removes:")
 	printUninstallItems(out, options.home, plan.Remove)
 	printUninstallKept(out, options.home, plan.Keep)
 	switch {
 	case options.dryRun:
 		_, _ = fmt.Fprintln(out, "\nDry run: nothing was removed. Run bl uninstall to remove these.")
-		printCLIRemoval(out, options)
+		printCLIRemoval(out)
 		return nil
 	case options.yes:
 	case !options.interactive:
@@ -153,14 +153,11 @@ func runUninstall(ctx context.Context, options uninstallOptions) error {
 	}
 	if len(removed) > 0 {
 		_, _ = fmt.Fprintln(out, "\nRestart your coding agents so they stop loading them.")
+		if !slices.ContainsFunc(failed, func(item agentsetup.UninstallItem) bool { return item.Group == agentsetup.UninstallGroupHold }) {
+			_, _ = fmt.Fprintln(out, "CLI upgrades leave them out until you run bl setup, which adds them back.")
+		}
 	}
-	if plan.AutoUpdateOff {
-		_, _ = fmt.Fprintln(out, "Automatic skills updates are off; bl setup turns them back on.")
-	}
-	if mcp {
-		_, _ = fmt.Fprintln(out, "Upgrades no longer add the MCP servers; run bl setup to add them back.")
-	}
-	printCLIRemoval(out, options)
+	printCLIRemoval(out)
 	if len(failed) > 0 {
 		return errUninstallIncomplete
 	}
@@ -192,17 +189,6 @@ func printUninstallKept(out io.Writer, home string, kept []agentsetup.UninstallI
 	}
 }
 
-func printCLIRemoval(out io.Writer, options uninstallOptions) {
-	steps := agentsetup.CLIRemovalSteps(options.cli)
-	_, _ = fmt.Fprintln(out, "\nTo remove the bl CLI as well:")
-	for _, step := range steps {
-		switch {
-		case step.Command == "":
-			_, _ = fmt.Fprintf(out, "  %s\n", step.Note)
-		case step.Note == "":
-			_, _ = fmt.Fprintf(out, "  %s\n", step.Command)
-		default:
-			_, _ = fmt.Fprintf(out, "  %s  # %s\n", step.Command, step.Note)
-		}
-	}
+func printCLIRemoval(out io.Writer) {
+	_, _ = fmt.Fprintln(out, "\nTo remove the bl CLI as well: "+uninstallDocsURL)
 }

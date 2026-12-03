@@ -9,23 +9,28 @@ Remove the skills and MCP servers bl setup added to coding agents
 ### Synopsis
 
 Undo bl setup: remove the Blaxel agent skills and MCP servers that bl setup,
-bl skills and bl mcp added to the coding agents on this machine, and turn off
-their automatic updates, so CLI upgrades and the install scripts do not add
-them back.
+bl skills and bl mcp added to the coding agents on this machine. Once anything
+is removed, CLI upgrades and the install scripts leave the skills and MCP
+servers out, and automatic skills updates stay off, until you run bl setup.
 
 Only what Blaxel wrote and nobody changed since is removed. MCP server entries
 you configured or edited yourself, skills you edited, and skills managed by
-another tool (a link in ~/.agents/skills) are kept, and listed. A configuration
-file that setup created and that is empty afterwards is deleted.
+another tool (a link in ~/.agents/skills) are kept, and listed.
 
 In a terminal, uninstall lists what it removes and asks first; --yes removes it
 without asking. Without a terminal and without --yes, it only lists it.
 --dry-run lists it and changes nothing.
 
-Uninstall never deletes the running bl. It ends with the commands that remove
-the CLI for the way it was installed (Homebrew, the install script, or
-install.ps1 on Windows). If you keep bl, bl setup adds the skills and MCP
-servers back and turns their automatic updates on again.
+Uninstall never deletes bl itself. To remove the CLI too, undo the way it was
+installed, then delete ~/.blaxel, which holds your logins and settings:
+
+```
+Homebrew     brew uninstall blaxel
+install.sh   rm ~/.local/bin/bl ~/.local/bin/blaxel, then delete the lines
+             under "# Added by the Blaxel installer" in your shell profile
+install.ps1  Remove-Item -Recurse $env:LOCALAPPDATA\blaxel, then take that
+             folder off your user Path
+```
 
 ```
 bl uninstall [flags]
@@ -50,7 +55,7 @@ bl uninstall [flags]
       --dry-run       List what would be removed and change nothing
   -h, --help          help for uninstall
       --skip-mcp      Keep the Blaxel MCP servers
-      --skip-skills   Keep the Blaxel agent skills and automatic skills updates
+      --skip-skills   Keep the Blaxel agent skills
   -y, --yes           Remove without asking
 ```
 

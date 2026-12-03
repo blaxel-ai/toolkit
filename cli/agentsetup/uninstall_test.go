@@ -41,13 +41,15 @@ func planMCPUninstall(t *testing.T, e MCPEnv) UninstallPlan {
 	t.Helper()
 	plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true})
 	require.NoError(t, err)
-	require.NotEmpty(t, plan.Remove)
-	last := plan.Remove[len(plan.Remove)-1]
-	require.Equal(t, UninstallGroupMCPUpdates, last.Group)
-	require.Equal(t, mcpSetupStatePath(e.Home), last.Path)
-	require.True(t, plan.MCPAutoUpdateOff)
-	plan.Remove = plan.Remove[:len(plan.Remove)-1]
+	if n := len(plan.Remove); n > 0 {
+		require.Equal(t, holdItem(e.Home), plan.Remove[n-1])
+		plan.Remove = plan.Remove[:n-1]
+	}
 	return plan
+}
+
+func holdItem(home string) UninstallItem {
+	return UninstallItem{Group: UninstallGroupHold, Path: skillsUpdateStatePath(home), Detail: "off until bl setup"}
 }
 
 func runUninstallPlan(t *testing.T, plan UninstallPlan) {
@@ -91,8 +93,8 @@ func TestUninstallRemovesWhatSetupWroteForEveryAgent(t *testing.T) {
 			assert.Equal(t, map[string]string{target.File(e): expected}, itemDetails(plan.Remove))
 			assert.Empty(t, plan.Keep)
 			runUninstallPlan(t, plan)
-			assert.NoFileExists(t, target.File(e), "a file setup created is removed when nothing else is in it")
-			assert.NoFileExists(t, mcpCreatedPath(e.Home), "and so is its record")
+			assert.Nil(t, target.Entry(e, "blaxel"))
+			assert.Nil(t, target.Entry(e, "blaxel-docs"))
 			assert.Empty(t, planMCPUninstall(t, e).Remove)
 		})
 		t.Run(id+"/shared", func(t *testing.T) {
@@ -197,17 +199,15 @@ func TestUninstallRestoresTheCodexConfig(t *testing.T) {
 	writeTestFile(t, file, "[mcp_servers.blaxel-docs]\nurl = \"https://docs.blaxel.ai/mcp\"\n\n[profile]\nname = \"me\"\n")
 	runUninstallPlan(t, planMCPUninstall(t, e))
 	assert.Equal(t, "[profile]\nname = \"me\"\n", readTestFile(t, file))
-}
 
-func TestUninstallRestoresACRLFGooseConfig(t *testing.T) {
-	var commands []fakeCommand
-	e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
-	target := MCPTargets["goose"]
-	original := "# keep my settings\ntheme: dark # keep my theme\nextensions:\n  other:\n    name: other\n    type: stdio\n    cmd: my-server\n    enabled: false\n"
-	writeTestFile(t, target.File(e), strings.ReplaceAll(original, "\n", "\r\n"))
-	require.NoError(t, ConfigureAgentMCP(context.Background(), e, target, []MCPServer{testResourceServer, testDocsServer}).Err)
+	github := "# my GitHub server\n[mcp_servers.github]\nurl = \"https://example.com/mcp\"\n"
+	writeTestFile(t, file, "model = \"gpt-5\"\n\n[mcp_servers.blaxel]\ncommand = \"/opt/blaxel/bin/bl\"\nargs = [\"mcp\"]\n\n"+github)
 	runUninstallPlan(t, planMCPUninstall(t, e))
-	assert.Equal(t, original, readTestFile(t, target.File(e)))
+	assert.Equal(t, "model = \"gpt-5\"\n\n"+github, readTestFile(t, file), "the comment above the next table stays")
+
+	writeTestFile(t, file, "[mcp_servers.blaxel-docs]\nurl = \"https://docs.blaxel.ai/mcp\"\n"+github)
+	runUninstallPlan(t, planMCPUninstall(t, e))
+	assert.Equal(t, github, readTestFile(t, file))
 }
 
 func TestUninstallJSONKeepsOtherSettings(t *testing.T) {
@@ -233,58 +233,22 @@ func TestUninstallJSONKeepsOtherSettings(t *testing.T) {
 	}
 }
 
-func TestUninstallDeletesOnlyConfigFilesSetupCreated(t *testing.T) {
-	servers := []MCPServer{testResourceServer, testDocsServer}
-	for _, fixture := range []struct{ name, target, before, after string }{
-		{"empty JSON object", "cursor", "{}\n", "{\n  \"mcpServers\": {}\n}\n"},
-		{"empty TOML file", "codex", "", ""},
-	} {
-		t.Run("there before setup/"+fixture.name, func(t *testing.T) {
-			var commands []fakeCommand
-			e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
-			target := MCPTargets[fixture.target]
-			writeTestFile(t, target.File(e), fixture.before)
-			require.NoError(t, ConfigureAgentMCP(context.Background(), e, target, servers).Err)
-			assert.NoFileExists(t, mcpCreatedPath(e.Home))
-			runUninstallPlan(t, planMCPUninstall(t, e))
-			assert.Equal(t, fixture.after, readTestFile(t, target.File(e)))
-		})
-	}
-	t.Run("created by setup", func(t *testing.T) {
-		var commands []fakeCommand
-		e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
-		target := MCPTargets["cursor"]
-		require.NoError(t, ConfigureAgentMCP(context.Background(), e, target, servers[:1]).Err)
-		require.NoError(t, ConfigureAgentMCP(context.Background(), e, target, servers).Err)
-		assert.True(t, mcpConfigCreated(e.Home, target.File(e)))
-		runUninstallPlan(t, planMCPUninstall(t, e))
-		assert.NoFileExists(t, target.File(e))
-		assert.NoFileExists(t, mcpCreatedPath(e.Home))
-	})
-	t.Run("damaged record", func(t *testing.T) {
-		var commands []fakeCommand
-		e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
-		target := MCPTargets["cursor"]
-		require.NoError(t, ConfigureAgentMCP(context.Background(), e, target, servers).Err)
-		writeTestFile(t, mcpCreatedPath(e.Home), "[broken")
-		runUninstallPlan(t, planMCPUninstall(t, e))
-		assert.JSONEq(t, `{"mcpServers":{}}`, readTestFile(t, target.File(e)))
-	})
-}
-
 func TestUninstallRechecksBeforeRemoving(t *testing.T) {
 	var commands []fakeCommand
 	e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
 	target := MCPTargets["cursor"]
 	require.NoError(t, ConfigureAgentMCP(context.Background(), e, target, []MCPServer{testResourceServer}).Err)
-	plan := planMCPUninstall(t, e)
+	plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true})
+	require.NoError(t, err)
+	require.Len(t, plan.Remove, 2)
 	changed := `{"mcpServers":{"blaxel":{"command":"/opt/blaxel/bin/bl","args":["mcp","--verbose"]}}}`
 	writeTestFile(t, target.File(e), changed)
 	items, err := plan.Run(context.Background())
 	require.NoError(t, err)
-	require.Len(t, items, 1)
+	require.Len(t, items, 1, "nothing was removed, so updates are not held")
 	require.ErrorIs(t, items[0].Err, errChangedSincePlan)
 	assert.Equal(t, changed, readTestFile(t, target.File(e)))
+	assert.False(t, HeldByUninstall(e.Home))
 }
 
 func TestUninstallKeepsASkillEditedAfterThePlan(t *testing.T) {
@@ -340,10 +304,9 @@ func TestUninstallRemovesInstalledSkills(t *testing.T) {
 		filepath.Join(agents, "skills", "blaxel-cli"): "",
 		filepath.Join(agents, "skills", "blaxel-sdk"): "",
 		SkillsLockPath(home, noEnv):                   "entries for blaxel-cli and blaxel-sdk",
-		skillsUpdateStatePath(home):                   "automatic updates off",
+		skillsUpdateStatePath(home):                   "off until bl setup",
 	}, itemDetails(plan.Remove))
 	assert.Empty(t, plan.Keep)
-	assert.True(t, plan.AutoUpdateOff)
 
 	runUninstallPlan(t, plan)
 	assert.ElementsMatch(t, []string{"my-skill"}, dirNames(t, filepath.Join(agents, "skills")))
@@ -386,11 +349,9 @@ func TestUninstallKeepsEditedAndExternallyManagedSkills(t *testing.T) {
 		filepath.Join(root, "blaxel-cli"): "externally managed link",
 		filepath.Join(root, "blaxel-sdk"): "changed since it was installed",
 	}, itemDetails(plan.Keep))
-	assert.Equal(t, map[string]string{skillsUpdateStatePath(home): "automatic updates off"}, itemDetails(plan.Remove))
+	assert.Empty(t, plan.Remove, "nothing to remove, so updates stay as they are")
 	runUninstallPlan(t, plan)
-	after := snapshot(t, home)
-	delete(after, skillsUpdateStatePath(home))
-	assert.Equal(t, before, after, "only automatic updates were turned off")
+	assert.Equal(t, before, snapshot(t, home))
 	assert.Equal(t, skillManifest("blaxel-cli")+"External fork.\n", readTestFile(t, filepath.Join(external, "SKILL.md")))
 }
 
@@ -429,155 +390,78 @@ func TestUninstallCleansUpAfterADeletedSkill(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func TestUninstallTurnsOffAutomaticMCPUpdatesOnce(t *testing.T) {
-	var commands []fakeCommand
-	e := testMCPEnv(t.TempDir(), map[string]string{}, &commands, "", nil)
-	require.NoError(t, ConfigureAgentMCP(context.Background(), e, MCPTargets["cursor"], []MCPServer{testResourceServer, testDocsServer}).Err)
-	assert.False(t, MCPAutoUpdateOff(e.Home))
-
-	skipped, err := PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true, SkipMCP: true})
-	require.NoError(t, err)
-	assert.Empty(t, skipped.Remove, "--skip-mcp keeps the servers and their updates")
-
-	plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true})
-	require.NoError(t, err)
-	assert.Equal(t, map[string]string{
-		MCPTargets["cursor"].File(e): "blaxel, blaxel-docs",
-		mcpSetupStatePath(e.Home):    "automatic updates off",
-	}, itemDetails(plan.Remove))
-	runUninstallPlan(t, plan)
-	assert.True(t, MCPAutoUpdateOff(e.Home))
-	assert.JSONEq(t, `{"autoupdate":false}`, readTestFile(t, mcpSetupStatePath(e.Home)))
-	again, err := PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true})
-	require.NoError(t, err)
-	assert.Empty(t, again.Remove, "a second uninstall finds nothing")
-
-	require.NoError(t, SetMCPAutoUpdate(e.Home, true))
-	assert.False(t, MCPAutoUpdateOff(e.Home))
-	assert.NoFileExists(t, mcpSetupStatePath(e.Home))
-	require.NoError(t, SetMCPAutoUpdate(e.Home, true), "turning on twice is fine")
-
-	writeTestFile(t, mcpSetupStatePath(e.Home), "{broken")
-	assert.True(t, MCPAutoUpdateOff(e.Home))
-	plan, err = PlanUninstall(context.Background(), UninstallOptions{Home: e.Home, Env: e.Env, MCP: e, SkipSkills: true})
-	require.NoError(t, err)
-	assert.Equal(t, map[string]string{mcpSetupStatePath(e.Home): "automatic updates off"}, itemDetails(plan.Remove))
-}
-
-func TestUninstallTurnsOffAutomaticUpdatesOnce(t *testing.T) {
+func TestUninstallHoldsUpdatesOnlyWhenItRemovesSomething(t *testing.T) {
 	home := t.TempDir()
-	enabled := true
-	require.NoError(t, WriteSkillsUpdateState(home, SkillsUpdateState{AutoUpdate: &enabled, Revision: strings.Repeat("a", 40)}))
-	plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, SkipMCP: true})
+	plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, MCP: testMCPEnv(home, nil, nil, "", nil)})
 	require.NoError(t, err)
-	assert.Equal(t, map[string]string{skillsUpdateStatePath(home): "automatic updates off"}, itemDetails(plan.Remove))
+	assert.Empty(t, plan.Remove, "a fresh home has nothing to remove")
 	runUninstallPlan(t, plan)
+	assert.NoDirExists(t, filepath.Join(home, ".blaxel"))
+
+	installTestSkills(t, home)
+	enabled := true
 	state, err := ReadSkillsUpdateState(home)
 	require.NoError(t, err)
-	assert.Equal(t, SkillsUpdateState{AutoUpdate: &enabled, Uninstalled: true}, state, "only the user's preference, and the uninstall, are kept")
-	assert.True(t, SkillsAutoUpdateOffByUninstall(home))
-	assert.Equal(t, "disabled by bl uninstall until bl setup", SkillsUpdateDisabled(state, noEnv))
+	state.AutoUpdate, state.Revision, state.Failure = &enabled, strings.Repeat("a", 40), "network down"
+	state.InstalledRevisions, state.SkippedSkills = map[string]string{"blaxel-cli": strings.Repeat("b", 40)}, []string{"blaxel-extra"}
+	require.NoError(t, WriteSkillsUpdateState(home, state))
+	plan, err = PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, SkipMCP: true})
+	require.NoError(t, err)
+	assert.Equal(t, holdItem(home), plan.Remove[len(plan.Remove)-1])
+	runUninstallPlan(t, plan)
+	held, err := ReadSkillsUpdateState(home)
+	require.NoError(t, err)
+	state.Uninstalled = true
+	assert.Equal(t, state, held, "the uninstall is added and the rest of the state is kept")
+	assert.True(t, HeldByUninstall(home))
+	assert.Equal(t, "disabled by bl uninstall until bl setup", SkillsUpdateDisabled(held, noEnv))
 	plan, err = PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, SkipMCP: true})
 	require.NoError(t, err)
 	assert.Empty(t, plan.Remove)
 }
 
-func TestResumeSkillsAutoUpdateOnlyAfterUninstall(t *testing.T) {
+func TestLiftUninstallHoldKeepsTheUsersChoice(t *testing.T) {
 	disabled := false
-	t.Run("uninstall", func(t *testing.T) {
-		home := t.TempDir()
+	uninstall := func(t *testing.T, home string) {
+		t.Helper()
 		plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, SkipMCP: true})
 		require.NoError(t, err)
-		assert.True(t, plan.AutoUpdateOff)
 		runUninstallPlan(t, plan)
-		require.NoError(t, ResumeSkillsAutoUpdate(context.Background(), home))
+		require.True(t, HeldByUninstall(home))
+	}
+	t.Run("uninstall", func(t *testing.T) {
+		home := t.TempDir()
+		installTestSkills(t, home)
+		uninstall(t, home)
+		require.NoError(t, LiftUninstallHold(context.Background(), home))
 		state, err := ReadSkillsUpdateState(home)
 		require.NoError(t, err)
 		assert.Empty(t, SkillsUpdateDisabled(state, noEnv))
-		assert.False(t, SkillsAutoUpdateOffByUninstall(home))
+		assert.False(t, HeldByUninstall(home))
 	})
 	t.Run("user before uninstall", func(t *testing.T) {
 		home := t.TempDir()
-		require.NoError(t, WriteSkillsUpdateState(home, SkillsUpdateState{AutoUpdate: &disabled, Revision: strings.Repeat("a", 40)}))
-		plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, SkipMCP: true})
-		require.NoError(t, err)
-		assert.False(t, plan.AutoUpdateOff, "updates were already off by the user's choice")
-		runUninstallPlan(t, plan)
+		installTestSkills(t, home)
+		require.NoError(t, changeSkillsUpdateState(context.Background(), home, func(state *SkillsUpdateState) { state.AutoUpdate = &disabled }))
+		uninstall(t, home)
+		require.NoError(t, LiftUninstallHold(context.Background(), home))
 		state, err := ReadSkillsUpdateState(home)
 		require.NoError(t, err)
-		assert.Equal(t, SkillsUpdateState{AutoUpdate: &disabled, Uninstalled: true}, state)
-		assert.True(t, SkillsAutoUpdateOffByUninstall(home), "the uninstall is recorded next to the user's choice")
-		require.NoError(t, ResumeSkillsAutoUpdate(context.Background(), home))
-		state, err = ReadSkillsUpdateState(home)
-		require.NoError(t, err)
-		assert.Equal(t, SkillsUpdateState{AutoUpdate: &disabled}, state, "the user's choice stays")
+		assert.Equal(t, &disabled, state.AutoUpdate, "the user's choice stays")
+		assert.False(t, state.Uninstalled)
 	})
 	t.Run("user after uninstall", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
 		t.Setenv("USERPROFILE", home)
-		runUninstallPlan(t, func() UninstallPlan {
-			plan, err := PlanUninstall(context.Background(), UninstallOptions{Home: home, Env: noEnv, SkipMCP: true})
-			require.NoError(t, err)
-			return plan
-		}())
+		installTestSkills(t, home)
+		uninstall(t, home)
 		require.NoError(t, SetSkillsAutoUpdate(context.Background(), false))
-		assert.True(t, SkillsAutoUpdateOffByUninstall(home), "bl skills autoupdate off keeps the uninstall")
-		require.NoError(t, ResumeSkillsAutoUpdate(context.Background(), home))
+		assert.True(t, HeldByUninstall(home), "bl skills autoupdate off keeps the hold")
+		require.NoError(t, LiftUninstallHold(context.Background(), home))
 		state, err := ReadSkillsUpdateState(home)
 		require.NoError(t, err)
-		assert.Equal(t, SkillsUpdateState{AutoUpdate: &disabled}, state, "the user's choice stays")
-	})
-}
-
-func TestCLIRemovalSteps(t *testing.T) {
-	never := func(string) bool { return false }
-	t.Run("install script", func(t *testing.T) {
-		home := t.TempDir()
-		bin := filepath.Join(home, ".local", "bin")
-		writeTestFile(t, filepath.Join(bin, "bl"), "")
-		writeTestFile(t, filepath.Join(bin, "blaxel"), "")
-		writeTestFile(t, filepath.Join(home, ".zsh", "completions", "_bl"), "")
-		writeTestFile(t, filepath.Join(home, ".zshrc"), "alias ll='ls -l'\n\n"+installerMarker+"\nexport PATH=\"$HOME/.local/bin:$PATH\"\n")
-		writeTestFile(t, filepath.Join(home, ".bashrc"), "# nothing from Blaxel\n")
-		steps := CLIRemovalSteps(CLIInstall{Executable: filepath.Join(bin, "bl"), Home: home, GOOS: "linux", Env: noEnv, Sudo: never})
-		assert.Equal(t, []CLIRemovalStep{
-			{Command: "rm ~/.local/bin/bl ~/.local/bin/blaxel"},
-			{Command: "rm ~/.zsh/completions/_bl", Note: "shell completions"},
-			{Note: `In ~/.zshrc, delete the lines under "# Added by the Blaxel installer"`},
-			{Command: "rm -rf ~/.blaxel", Note: "your Blaxel logins and settings"},
-		}, steps)
-	})
-	t.Run("system folder", func(t *testing.T) {
-		home, bin := t.TempDir(), filepath.Join(t.TempDir(), "my bin")
-		writeTestFile(t, filepath.Join(bin, "bl"), "")
-		steps := CLIRemovalSteps(CLIInstall{Executable: filepath.Join(bin, "bl"), Home: home, GOOS: "darwin", Env: noEnv,
-			Sudo: func(string) bool { return true }})
-		assert.Equal(t, "sudo rm '"+filepath.Join(bin, "bl")+"'", steps[0].Command)
-	})
-	t.Run("Homebrew", func(t *testing.T) {
-		prefix := t.TempDir()
-		keg := filepath.Join(prefix, "Cellar", "blaxel", "1.2.3", "bin", "blaxel")
-		writeTestFile(t, keg, "")
-		require.NoError(t, os.MkdirAll(filepath.Join(prefix, "bin"), 0755))
-		executable := keg
-		if runtime.GOOS != "windows" {
-			executable = filepath.Join(prefix, "bin", "bl")
-			require.NoError(t, os.Symlink(keg, executable))
-		}
-		steps := CLIRemovalSteps(CLIInstall{Executable: executable, Home: t.TempDir(), GOOS: "darwin", Env: noEnv, Sudo: never})
-		assert.Equal(t, []string{"brew uninstall blaxel", "brew untap blaxel-ai/blaxel", "rm -rf ~/.blaxel"},
-			[]string{steps[0].Command, steps[1].Command, steps[2].Command})
-	})
-	t.Run("install.ps1", func(t *testing.T) {
-		home, local := t.TempDir(), t.TempDir()
-		dir := filepath.Join(local, "blaxel")
-		writeTestFile(t, filepath.Join(dir, "bl.exe"), "")
-		env := map[string]string{"LOCALAPPDATA": local}
-		steps := CLIRemovalSteps(CLIInstall{Executable: filepath.Join(dir, "bl.exe"), Home: home, GOOS: "windows", Env: func(key string) string { return env[key] }, Sudo: never})
-		require.Len(t, steps, 3)
-		assert.Equal(t, "Remove-Item -Recurse -LiteralPath '"+dir+"'", steps[0].Command)
-		assert.Equal(t, "[Environment]::SetEnvironmentVariable('Path', (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') | Where-Object { $_ -ne '"+dir+"' }) -join ';', 'User')", steps[1].Command)
-		assert.Equal(t, "Remove-Item -Recurse -LiteralPath '"+filepath.Join(home, ".blaxel")+"'", steps[2].Command)
+		assert.Equal(t, &disabled, state.AutoUpdate, "the user's choice stays")
+		assert.False(t, state.Uninstalled)
 	})
 }

@@ -32,12 +32,7 @@ func setUpForUninstall(t *testing.T) (uninstallOptions, *bytes.Buffer) {
 		require.NoError(t, agentsetup.ConfigureAgentMCP(context.Background(), mcp, agentsetup.MCPTargets[id], servers).Err)
 	}
 	var out bytes.Buffer
-	bin := filepath.Join(home, ".local", "bin")
-	writeTestFile(t, filepath.Join(bin, "bl"), "")
-	return uninstallOptions{
-		home: home, env: noEnv, mcp: mcp, out: &out, in: strings.NewReader(""),
-		cli: agentsetup.CLIInstall{Executable: filepath.Join(bin, "bl"), Home: home, GOOS: "linux", Env: noEnv, Sudo: func(string) bool { return false }},
-	}, &out
+	return uninstallOptions{home: home, env: noEnv, mcp: mcp, out: &out, in: strings.NewReader("")}, &out
 }
 
 func homeFiles(t *testing.T, home string) []string {
@@ -50,6 +45,20 @@ func homeFiles(t *testing.T, home string) []string {
 		return err
 	}))
 	return files
+}
+
+func TestUninstallOnAFreshHomeHasNothingToRemove(t *testing.T) {
+	home := t.TempDir()
+	var out bytes.Buffer
+	var commands []fakeCommand
+	options := uninstallOptions{home: home, env: noEnv, mcp: testMCPEnv(home, map[string]string{}, &commands, "", nil), out: &out, in: strings.NewReader("")}
+	require.NoError(t, runUninstall(context.Background(), options), "nothing to remove needs neither a terminal nor --yes")
+	assert.Empty(t, homeFiles(t, home))
+	assert.False(t, agentsetup.HeldByUninstall(home))
+	text := out.String()
+	assert.Contains(t, text, "Nothing to remove")
+	assert.Contains(t, text, "To remove the bl CLI as well: "+uninstallDocsURL)
+	assert.NotContains(t, text, "Restart")
 }
 
 func TestUninstallDryRunChangesNothing(t *testing.T) {
@@ -66,11 +75,10 @@ func TestUninstallDryRunChangesNothing(t *testing.T) {
 		"  Skills\n    " + filepath.Join("~", ".claude", "skills", "blaxel-cli") + "  ",
 		"    " + filepath.Join("~", ".agents", "skills", "blaxel-cli") + "\n",
 		"    " + filepath.Join("~", ".agents", ".skill-lock.json") + "  entries for blaxel-cli and blaxel-sdk\n",
-		"  Skills updates\n    " + filepath.Join("~", ".blaxel", "skills", "state.json") + "  automatic updates off\n",
-		"  MCP servers\n    " + filepath.Join("~", ".claude.json") + "  blaxel, blaxel-docs\n    " + filepath.Join("~", ".cursor", "mcp.json") + "  blaxel, blaxel-docs\n",
+		"  MCP servers\n    " + filepath.Join("~", ".claude.json") + "  blaxel, blaxel-docs\n    " + filepath.Join("~", ".cursor", "mcp.json") + "  blaxel, blaxel-docs\n" +
+			"  Automatic updates\n    " + filepath.Join("~", ".blaxel", "skills", "state.json") + "  off until bl setup\n",
 		"Dry run: nothing was removed.",
-		"  MCP updates\n    " + filepath.Join("~", ".blaxel", "mcp", "state.json") + "  automatic updates off\n",
-		"To remove the bl CLI as well:\n  rm ~/.local/bin/bl\n  rm -rf ~/.blaxel  # your Blaxel logins and settings\n",
+		"To remove the bl CLI as well: " + uninstallDocsURL + "\n",
 	} {
 		assert.Contains(t, text, expected)
 	}
@@ -109,19 +117,19 @@ func TestUninstallYesRemovesEverythingSetupWrote(t *testing.T) {
 	require.NoError(t, runUninstall(context.Background(), options))
 	home := options.home
 	assert.Equal(t, []string{
-		filepath.Join(string(filepath.Separator)+".blaxel", "mcp", "state.json"),
 		filepath.Join(string(filepath.Separator)+".blaxel", "skills", "state.json"),
 		filepath.Join(string(filepath.Separator)+".blaxel", "skills", "update.lock"),
+		string(filepath.Separator) + ".claude.json",
 		filepath.Join(string(filepath.Separator)+".cursor", "mcp.json"),
-		filepath.Join(string(filepath.Separator)+".local", "bin", "bl"),
 	}, homeFiles(t, home))
 	assert.JSONEq(t, `{"mcpServers":{"mine":{"url":"https://example.com/mcp"}}}`, readTestFile(t, filepath.Join(home, ".cursor", "mcp.json")))
+	assert.JSONEq(t, `{"mcpServers":{}}`, readTestFile(t, filepath.Join(home, ".claude.json")))
 	text := out.String()
 	assert.Contains(t, text, "Removed:\n  Skills\n")
 	assert.Contains(t, text, "Restart your coding agents")
-	assert.Contains(t, text, "Automatic skills updates are off; bl setup turns them back on.")
-	assert.Contains(t, text, "Upgrades no longer add the MCP servers; run bl setup to add them back.")
+	assert.Contains(t, text, "CLI upgrades leave them out until you run bl setup, which adds them back.")
 	assert.NotContains(t, text, "Not removed")
+	assert.True(t, agentsetup.HeldByUninstall(home))
 
 	out.Reset()
 	require.NoError(t, runUninstall(context.Background(), options))
@@ -134,17 +142,17 @@ func TestUninstallSkipFlags(t *testing.T) {
 	options.yes, options.skipSkills = true, true
 	require.NoError(t, runUninstall(context.Background(), options))
 	assert.DirExists(t, filepath.Join(options.home, ".agents", "skills", "blaxel-cli"))
-	assert.NoFileExists(t, filepath.Join(options.home, ".claude.json"))
-	assert.NotContains(t, out.String(), "Automatic skills updates")
-	assert.Contains(t, out.String(), "run bl setup to add them back")
+	assert.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"))
+	assert.True(t, agentsetup.HeldByUninstall(options.home))
+	assert.Contains(t, out.String(), "CLI upgrades leave them out until you run bl setup")
 
 	options, out = setUpForUninstall(t)
 	options.yes, options.skipMCP = true, true
 	require.NoError(t, runUninstall(context.Background(), options))
 	assert.NoDirExists(t, filepath.Join(options.home, ".agents", "skills", "blaxel-cli"))
-	assert.FileExists(t, filepath.Join(options.home, ".claude.json"))
-	assert.False(t, agentsetup.MCPAutoUpdateOff(options.home))
-	assert.NotContains(t, out.String(), "run bl setup to add them back")
+	assert.NotNil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"))
+	assert.True(t, agentsetup.HeldByUninstall(options.home))
+	assert.Contains(t, out.String(), "CLI upgrades leave them out until you run bl setup")
 }
 
 func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
@@ -152,47 +160,29 @@ func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
 	options.yes = true
 	require.NoError(t, runUninstall(context.Background(), options))
 	home := options.home
-	cursorFile := filepath.Join(home, ".cursor", "mcp.json")
-	cursor := readTestFile(t, cursorFile)
-	require.True(t, agentsetup.MCPAutoUpdateOff(home))
-	require.True(t, agentsetup.SkillsAutoUpdateOffByUninstall(home))
+	cursorFile, claudeFile := filepath.Join(home, ".cursor", "mcp.json"), filepath.Join(home, ".claude.json")
+	cursor, claude := readTestFile(t, cursorFile), readTestFile(t, claudeFile)
+	require.True(t, agentsetup.HeldByUninstall(home))
 
 	recorder := &setupRecorder{}
 	refresh := testSetupOptions(t, home, map[string]string{mcpInstallEnv: "true", agentsetup.SkillsInstallEnv: "true"}, recorder)
 	runSetupRefresh(context.Background(), refresh)
 	assert.Empty(t, recorder.skillsAgents)
 	assert.Equal(t, cursor, readTestFile(t, cursorFile))
-	assert.NoFileExists(t, filepath.Join(home, ".claude.json"))
+	assert.Equal(t, claude, readTestFile(t, claudeFile))
 	assert.Contains(t, recorder.text(t), "skills skipped; MCP skipped")
-
-	recorder = &setupRecorder{}
-	installer := testSetupOptions(t, home, map[string]string{installerEnv: "1", installerShellEnv: "bl on PATH"}, recorder)
-	installer.yes = true
-	require.NoError(t, runSetup(context.Background(), installer))
-	assert.Empty(t, recorder.skillsAgents)
-	assert.Equal(t, cursor, readTestFile(t, cursorFile))
-	assert.NoFileExists(t, filepath.Join(home, ".claude.json"))
-	text := recorder.text(t)
-	for _, wrong := range []string{"set up · skills", "already set up", "Restart your agents", "undo this setup"} {
-		assert.NotContains(t, text, wrong)
-	}
-	assert.Contains(t, text, "skills and MCP servers stay removed after bl uninstall")
-	assert.Contains(t, text, "add the skills and MCP servers back")
 
 	skipped := testSetupOptions(t, home, map[string]string{}, &setupRecorder{})
 	skipped.skipMCP, skipped.skipSkills = true, true
 	require.NoError(t, runSetup(context.Background(), skipped))
-	assert.True(t, agentsetup.MCPAutoUpdateOff(home))
-	assert.True(t, agentsetup.SkillsAutoUpdateOffByUninstall(home))
+	assert.True(t, agentsetup.HeldByUninstall(home), "a setup that adds nothing keeps the hold")
 
 	failing := testSetupOptions(t, home, map[string]string{}, &setupRecorder{})
 	failing.installSkills = func(context.Context, []agentsetup.SkillsAgent) (agentsetup.SkillsInstallResult, error) {
 		return agentsetup.SkillsInstallResult{}, errors.New("archive unavailable")
 	}
 	require.Error(t, runSetup(context.Background(), failing))
-	assert.True(t, agentsetup.SkillsAutoUpdateOffByUninstall(home), "a failed skills install keeps them off")
-	assert.False(t, agentsetup.MCPAutoUpdateOff(home))
-	require.NoError(t, agentsetup.SetMCPAutoUpdate(home, false))
+	assert.True(t, agentsetup.HeldByUninstall(home), "a failed install keeps the hold")
 
 	recorder = &setupRecorder{}
 	setup := testSetupOptions(t, home, map[string]string{}, recorder)
@@ -201,8 +191,7 @@ func TestUninstallKeepsSkillsAndMCPOffUntilSetup(t *testing.T) {
 	assert.NotNil(t, agentsetup.MCPTargets["cursor"].Entry(setup.mcp, "blaxel"))
 	assert.NotNil(t, agentsetup.MCPTargets["cursor"].Entry(setup.mcp, "mine"))
 	assert.NotNil(t, agentsetup.MCPTargets["claude-code"].Entry(setup.mcp, "blaxel-docs"))
-	assert.False(t, agentsetup.MCPAutoUpdateOff(home))
-	assert.NoFileExists(t, filepath.Join(home, ".blaxel", "mcp", "state.json"))
+	assert.False(t, agentsetup.HeldByUninstall(home))
 	state, err := agentsetup.ReadSkillsUpdateState(home)
 	require.NoError(t, err)
 	assert.Empty(t, agentsetup.SkillsUpdateDisabled(state, noEnv))
@@ -228,26 +217,19 @@ func TestUninstallKeepsSkillsOffWithTheUsersUpdatesChoice(t *testing.T) {
 			if !before {
 				require.NoError(t, agentsetup.SetSkillsAutoUpdate(context.Background(), false))
 			}
-			require.True(t, agentsetup.SkillsAutoUpdateOffByUninstall(home))
+			require.True(t, agentsetup.HeldByUninstall(home))
 
 			recorder := &setupRecorder{}
 			runSetupRefresh(context.Background(), testSetupOptions(t, home, map[string]string{agentsetup.SkillsInstallEnv: "true"}, recorder))
 			assert.Empty(t, recorder.skillsAgents)
 
 			recorder = &setupRecorder{}
-			installer := testSetupOptions(t, home, map[string]string{installerEnv: "1", installerShellEnv: "bl on PATH"}, recorder)
-			installer.yes = true
-			require.NoError(t, runSetup(context.Background(), installer))
-			assert.Empty(t, recorder.skillsAgents)
-			assert.Contains(t, recorder.text(t), "skills and MCP servers stay removed after bl uninstall")
-
-			recorder = &setupRecorder{}
 			require.NoError(t, runSetup(context.Background(), testSetupOptions(t, home, map[string]string{}, recorder)))
 			assert.NotEmpty(t, recorder.skillsAgents)
-			assert.False(t, agentsetup.SkillsAutoUpdateOffByUninstall(home))
+			assert.False(t, agentsetup.HeldByUninstall(home))
 			state, err := agentsetup.ReadSkillsUpdateState(home)
 			require.NoError(t, err)
-			assert.Equal(t, agentsetup.SkillsUpdateState{AutoUpdate: &disabled}, state, "the user's choice stays")
+			assert.Equal(t, &disabled, state.AutoUpdate, "the user's choice stays")
 		})
 	}
 }

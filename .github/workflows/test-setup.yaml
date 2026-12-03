@@ -95,7 +95,6 @@ jobs:
           if grep -qs '"blaxel' "$home/.cursor/mcp.json" "$home/.claude.json"; then echo "uninstall left a Blaxel MCP server"; exit 1; fi
           if grep -qs 'mcp_servers.blaxel' "$home/.codex/config.toml"; then echo "uninstall left the Codex MCP server"; exit 1; fi
           grep -q '"uninstalled": true' "$home/.blaxel/skills/state.json"
-          grep -q '"autoupdate": false' "$home/.blaxel/mcp/state.json"
           grep -q 'Nothing to remove' <<<"$(bl uninstall --yes)"
           BL_INSTALL_REFRESH=true BL_INSTALL_SKILLS=true BL_INSTALL_MCP=true bl setup --yes --skip-login
           if grep -qs '"blaxel' "$home/.cursor/mcp.json" "$home/.claude.json"; then echo "the refresh added the MCP servers back"; exit 1; fi
@@ -103,7 +102,6 @@ jobs:
           bl setup --yes --skip-login
           grep -q '"blaxel"' "$home/.cursor/mcp.json"
           test -f "$home/.agents/skills/blaxel-cli/SKILL.md"
-          if [ -e "$home/.blaxel/mcp/state.json" ]; then echo "bl setup left MCP updates off"; exit 1; fi
           if grep -q '"uninstalled": true' "$home/.blaxel/skills/state.json"; then echo "bl setup left the skills marked uninstalled"; exit 1; fi
 
       - name: Agent installer hand-off (macOS, Linux)
@@ -156,7 +154,6 @@ jobs:
             if ((Test-Path $path) -and (Select-String -Quiet -Path $path -Pattern $check[1])) { throw "bl uninstall left a Blaxel MCP server in $($check[0])" }
           }
           if (-not (Select-String -Quiet -Path (Join-Path $root ".blaxel\skills\state.json") -Pattern '"uninstalled": true')) { throw "bl uninstall did not mark the skills uninstalled" }
-          if (-not (Select-String -Quiet -Path (Join-Path $root ".blaxel\mcp\state.json") -Pattern '"autoupdate": false')) { throw "automatic MCP updates are still on" }
           $out = & "$env:RUNNER_TEMP\bl.exe" uninstall --yes
           if (-not ($out -match 'Nothing to remove')) { throw "a second bl uninstall found something to remove" }
           $env:BL_INSTALL_REFRESH = "true"
@@ -172,7 +169,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "bl setup exited with $LASTEXITCODE" }
           if (-not (Select-String -Quiet -Path $cursor -Pattern '"blaxel"')) { throw "bl setup did not add the MCP servers back" }
           if (-not (Test-Path (Join-Path $root ".agents\skills\blaxel-cli\SKILL.md"))) { throw "bl setup did not add the skills back" }
-          if (Test-Path (Join-Path $root ".blaxel\mcp\state.json")) { throw "bl setup left MCP updates off" }
           if (Select-String -Quiet -Path (Join-Path $root ".blaxel\skills\state.json") -Pattern '"uninstalled": true') { throw "bl setup left the skills marked uninstalled" }
 
           # Regression: a later namespaced SDK skill plus a flat duplicate

@@ -305,17 +305,11 @@ func addMCPServer(ctx context.Context, e MCPEnv, target MCPTarget, server MCPSer
 		}
 		return mcpReplaced, nil
 	}
-	file := target.File(e)
-	_, err := os.Lstat(file)
-	isNew := errors.Is(err, os.ErrNotExist)
 	if err := target.write(ctx, e, server, false); err != nil {
 		if errors.Is(err, errMCPServerExists) {
 			return mcpUnchanged, nil
 		}
 		return mcpUnchanged, err
-	}
-	if _, err := os.Lstat(file); isNew && err == nil {
-		_ = setMCPConfigCreated(e.Home, file, true)
 	}
 	return mcpAdded, nil
 }
@@ -410,7 +404,7 @@ func jsonServerTarget(file func(MCPEnv) string, container string, entry func(MCP
 			return err
 		},
 		remove: func(_ context.Context, e MCPEnv, name string) error {
-			return removeJSONConfigEntry(e.Home, file(e), container, name)
+			return removeJSONConfigEntry(file(e), container, name)
 		},
 	}
 }
@@ -480,7 +474,7 @@ var MCPTargets = map[string]MCPTarget{
 			return err
 		},
 		remove: func(_ context.Context, e MCPEnv, name string) error {
-			return removeCodexMCPServer(e.Home, codexConfigFile(e), name)
+			return removeCodexMCPServer(codexConfigFile(e), name)
 		},
 		removable: func(e MCPEnv, name string) bool {
 			data, err := os.ReadFile(codexConfigFile(e))
@@ -663,7 +657,7 @@ func claudeCommand(e MCPEnv) (string, error) {
 func removeClaudeMCPServer(ctx context.Context, e MCPEnv, name string) error {
 	claude, err := claudeCommand(e)
 	if err != nil {
-		return removeJSONConfigEntry(e.Home, claudeConfigFile(e), "mcpServers", name)
+		return removeJSONConfigEntry(claudeConfigFile(e), "mcpServers", name)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -673,18 +667,16 @@ func removeClaudeMCPServer(ctx context.Context, e MCPEnv, name string) error {
 	return nil
 }
 
-const codexSetupComment = " # Added by bl setup. Remove with: bl uninstall"
-
 // codexServerTable is the [mcp_servers.NAME] table setup writes.
 func codexServerTable(server MCPServer) (string, error) {
 	if !server.local() {
-		return fmt.Sprintf("[mcp_servers.%s]%s\nurl = %s\n", server.Name, codexSetupComment, tomlString(server.URL)), nil
+		return fmt.Sprintf("[mcp_servers.%s]\nurl = %s\n", server.Name, tomlString(server.URL)), nil
 	}
 	args, err := json.Marshal(server.Command[1:])
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("[mcp_servers.%s]%s\ncommand = %s\nargs = %s\n", server.Name, codexSetupComment, tomlString(server.Command[0]), args), nil
+	return fmt.Sprintf("[mcp_servers.%s]\ncommand = %s\nargs = %s\n", server.Name, tomlString(server.Command[0]), args), nil
 }
 
 // tomlString quotes a string as a TOML basic string. JSON string escapes are
@@ -753,12 +745,7 @@ func replaceCodexMCPServer(file string, server MCPServer) error {
 	if err != nil {
 		return err
 	}
-	// Keep the blank lines that separated the table from the next one.
-	trailing := ""
-	for i := end - 1; i > start && strings.TrimSpace(lines[i]) == ""; i-- {
-		trailing += lines[i]
-	}
-	updated := strings.Join(lines[:start], "") + table + trailing + strings.Join(lines[end:], "")
+	updated := strings.Join(lines[:start], "") + table + strings.Join(lines[end:], "")
 	var config struct {
 		MCPServers map[string]map[string]any `toml:"mcp_servers"`
 	}
@@ -773,22 +760,26 @@ func replaceCodexMCPServer(file string, server MCPServer) error {
 
 func codexServerTableLines(lines []string, name string) (start, end int) {
 	header := regexp.MustCompile(`^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*("?)` + regexp.QuoteMeta(name) + `("?)[ \t]*\][ \t]*(#.*)?$`)
-	start = -1
+	start, end = -1, -1
 	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
 		if start < 0 {
 			if header.MatchString(strings.TrimRight(line, "\r\n")) {
-				start = i
+				start, end = i, i+1
 			}
 			continue
 		}
-		if strings.HasPrefix(strings.TrimSpace(line), "[") {
-			return start, i
+		if strings.HasPrefix(trimmed, "[") {
+			break
+		}
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			end = i + 1
 		}
 	}
-	return start, len(lines)
+	return start, end
 }
 
-func removeCodexMCPServer(home, file, name string) error {
+func removeCodexMCPServer(file, name string) error {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return err
@@ -796,9 +787,6 @@ func removeCodexMCPServer(home, file, name string) error {
 	updated, err := codexConfigWithout(data, name)
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(updated) == "" {
-		return removeMCPConfigFile(home, file, []byte(updated))
 	}
 	return writeConfigFile(file, []byte(updated))
 }
@@ -808,6 +796,9 @@ func codexConfigWithout(data []byte, name string) (string, error) {
 	start, end := codexServerTableLines(lines, name)
 	if start < 0 {
 		return "", fmt.Errorf("%s is not an [mcp_servers.%s] table; remove it yourself", name, name)
+	}
+	for end < len(lines) && strings.TrimSpace(lines[end]) == "" {
+		end++
 	}
 	if end == len(lines) {
 		for start > 0 && strings.TrimSpace(lines[start-1]) == "" {
@@ -971,7 +962,7 @@ func upsertJSONConfig(file, container, name string, entry any, replace bool) (bo
 	return true, writeConfigFile(file, updated)
 }
 
-func removeJSONConfigEntry(home, file, container, name string) error {
+func removeJSONConfigEntry(file, container, name string) error {
 	_, members, err := readJSONConfig(file)
 	if err != nil {
 		return err
@@ -980,7 +971,7 @@ func removeJSONConfigEntry(home, file, container, name string) error {
 	if err != nil || !removed {
 		return err
 	}
-	return writeJSONConfig(home, file, members)
+	return writeJSONConfig(file, members)
 }
 
 func removeJSONServer(members []jsonMember, container, name string) ([]jsonMember, bool, error) {
@@ -1004,13 +995,10 @@ func removeJSONServer(members []jsonMember, container, name string) ([]jsonMembe
 	return members, true, nil
 }
 
-func writeJSONConfig(home, file string, members []jsonMember) error {
+func writeJSONConfig(file string, members []jsonMember) error {
 	data, err := encodeJSONObject(members)
 	if err != nil {
 		return err
-	}
-	if emptyJSONObject(data) {
-		return removeMCPConfigFile(home, file, data)
 	}
 	return writeConfigFile(file, data)
 }
@@ -1033,16 +1021,6 @@ func removeConfigFile(file string, empty []byte) error {
 		return os.Remove(file)
 	}
 	return writeConfigFile(file, empty)
-}
-
-func removeMCPConfigFile(home, file string, empty []byte) error {
-	if !mcpConfigCreated(home, file) {
-		return writeConfigFile(file, empty)
-	}
-	if err := removeConfigFile(file, empty); err != nil {
-		return err
-	}
-	return setMCPConfigCreated(home, file, false)
 }
 
 func mergeJSONServer(members []jsonMember, container, name string, entry any, replace bool) ([]byte, bool, error) {

@@ -21,7 +21,9 @@ bl skills autoupdate off, or with BL_INSTALL_SKILLS=false; CI is skipped.
 
 To uninstall them, run bl uninstall --skip-mcp: it removes the skills and their
 links in each coding agent's skills folder, and turns automatic updates off.
-bl uninstall alone also removes the Blaxel MCP servers.`,
+bl uninstall alone also removes the Blaxel MCP servers. After an uninstall,
+bl skills install and bl skills update leave automatic updates off; bl setup
+turns them back on.`,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return nil },
 	}
 	cmd.AddCommand(&cobra.Command{
