@@ -151,11 +151,12 @@ func runUninstall(ctx context.Context, options uninstallOptions) error {
 			_, _ = fmt.Fprintf(out, "  %s  %s\n", displayHomePath(options.home, item.Path), item.Err)
 		}
 	}
-	if len(removed) > 0 {
+	isHold := func(item agentsetup.UninstallItem) bool { return item.Group == agentsetup.UninstallGroupHold }
+	if slices.ContainsFunc(removed, func(item agentsetup.UninstallItem) bool { return !isHold(item) }) {
 		_, _ = fmt.Fprintln(out, "\nRestart your coding agents so they stop loading them.")
-		if !slices.ContainsFunc(failed, func(item agentsetup.UninstallItem) bool { return item.Group == agentsetup.UninstallGroupHold }) {
-			_, _ = fmt.Fprintln(out, "CLI upgrades leave them out until you run bl setup, which adds them back.")
-		}
+	}
+	if len(removed) > 0 && !slices.ContainsFunc(failed, isHold) {
+		_, _ = fmt.Fprintln(out, "CLI upgrades leave them out until you run bl setup, which adds them back.")
 	}
 	printCLIRemoval(out)
 	if len(failed) > 0 {
