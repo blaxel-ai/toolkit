@@ -667,9 +667,6 @@ func removeClaudeMCPServer(ctx context.Context, e MCPEnv, name string) error {
 	return nil
 }
 
-// codexSetupComment ends the header of each table setup writes, so a person or
-// agent reading config.toml finds how to remove it. Uninstall matches the
-// table by its values, so the comment does not need to be there.
 const codexSetupComment = " # Added by bl setup. Remove with: bl uninstall"
 
 // codexServerTable is the [mcp_servers.NAME] table setup writes.

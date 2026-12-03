@@ -293,7 +293,6 @@ setup_path() {
     return
   fi
   mkdir -p "$(dirname "$RC_FILE")"
-  # Say how to undo it where people and agents look, when this bl can.
   undo=""
   if "$BINDIR/$BINARY_SHORT_NAME" uninstall --help >/dev/null 2>&1; then
     undo="# To remove Blaxel, run: bl uninstall\n"
