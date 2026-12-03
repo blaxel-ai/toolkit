@@ -464,6 +464,14 @@ func TestReplaceCodexMCPServerKeepsTheRestOfTheFile(t *testing.T) {
 	assert.Equal(t, "[mcp_servers.blaxel]\ncommand = \"/opt/blaxel/bin/bl\"\nargs = [\"mcp\"]\n", readTestFile(t, file))
 }
 
+func TestReplaceCodexMCPServerKeepsTheCommentAboveTheNextTable(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.toml")
+	github := "# my GitHub server\n[mcp_servers.github]\nurl = \"https://example.com/mcp\"\n"
+	writeTestFile(t, file, "[mcp_servers.blaxel]\nurl = \"https://api.blaxel.ai/v0/mcp\"\n\n"+github)
+	require.NoError(t, replaceCodexMCPServer(file, testResourceServer))
+	assert.Equal(t, "[mcp_servers.blaxel]\ncommand = \"/opt/blaxel/bin/bl\"\nargs = [\"mcp\"]\n\n"+github, readTestFile(t, file))
+}
+
 func TestMCPAgentResultText(t *testing.T) {
 	assert.Equal(t, "added blaxel and blaxel-docs", MCPAgentResult{Added: []string{"blaxel", "blaxel-docs"}}.Short())
 	assert.Equal(t, "added blaxel-docs · blaxel from the Blaxel plugin",
