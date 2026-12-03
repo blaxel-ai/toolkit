@@ -108,7 +108,7 @@ bl new [type] [directory] [flags]
   -h, --help              help for new
   -l, --list              List available templates with descriptions
   -t, --template string   Template to use (skips interactive prompt)
-  -y, --yes               Skip interactive prompts (job creation also requires --template)
+  -y, --yes               Skip interactive prompts (requires --template for job, and for any type with more than one template)
 ```
 
 ### Options inherited from parent commands
