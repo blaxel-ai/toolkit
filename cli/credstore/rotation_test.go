@@ -306,21 +306,87 @@ func TestRejectedTokenIsRefreshedEvenWhenItLooksFresh(t *testing.T) {
 	assert.Equal(t, "rt-2", storedLogin(t, home).RefreshToken)
 }
 
-func TestRefreshGivesUpWhenAnotherProcessHoldsTheLock(t *testing.T) {
+func TestRefreshGoesAheadWithoutTheLockAfterTheWait(t *testing.T) {
 	server := newTokenServer(t, true)
 	home := t.TempDir()
 	path := writeLogin(t, home, "rt-1", expired())
 	holder := &credstore.Store{Path: path}
-	locked, release := make(chan struct{}), make(chan struct{})
+	locked, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(done)
 		_ = holder.Locked(context.Background(), func() error { close(locked); <-release; return nil })
 	}()
 	<-locked
-	defer close(release)
 	store := &credstore.Store{Path: path, LockTimeout: 200 * time.Millisecond}
+
+	creds, err := store.Refresh(context.Background(), credstore.Request{Workspace: "main", TokenURL: server.URL + "/v0/oauth/token", Held: blaxel.Credentials{RefreshToken: "rt-1"}})
+
+	require.NoError(t, err)
+	assert.Equal(t, "rt-2", creds.RefreshToken)
+	assert.Equal(t, []string{"rt-1"}, server.redemptions())
+	assert.FileExists(t, path+".lock", "the holder's lock is not removed by the waiter")
+	close(release)
+	<-done
+	assert.NoFileExists(t, path+".lock")
+}
+
+func TestLockFileHoldsThePidAndIsRemovedOnRelease(t *testing.T) {
+	path := writeLogin(t, t.TempDir(), "rt-1", expired())
+	store := &credstore.Store{Path: path}
+	var content string
+
+	err := store.Locked(context.Background(), func() error {
+		data, err := os.ReadFile(path + ".lock")
+		content = string(data)
+		return err
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("%d\n", os.Getpid()), content)
+	assert.NoFileExists(t, path+".lock")
+}
+
+func TestStaleLockFileIsReplaced(t *testing.T) {
+	server := newTokenServer(t, true)
+	home := t.TempDir()
+	path := writeLogin(t, home, "rt-1", expired())
+	require.NoError(t, os.WriteFile(path+".lock", []byte("99999\n"), 0o600))
+	old := time.Now().Add(-31 * time.Second)
+	require.NoError(t, os.Chtimes(path+".lock", old, old))
+	store := &credstore.Store{Path: path}
+	started := time.Now()
 
 	_, err := store.Refresh(context.Background(), credstore.Request{Workspace: "main", TokenURL: server.URL + "/v0/oauth/token", Held: blaxel.Credentials{RefreshToken: "rt-1"}})
 
-	assert.ErrorIs(t, err, credstore.ErrLockTimeout)
-	assert.Empty(t, server.redemptions())
+	require.NoError(t, err)
+	assert.Less(t, time.Since(started), 5*time.Second, "a stale lock is not waited out")
+	assert.Equal(t, "rt-2", storedLogin(t, home).RefreshToken)
+	assert.NoFileExists(t, path+".lock")
+}
+
+func TestRotatedTokenThatCouldNotBeSavedIsUsedInsteadOfTheSpentOneInTheFile(t *testing.T) {
+	if os.PathSeparator != '/' || os.Geteuid() == 0 {
+		t.Skip("needs a directory this user cannot write to")
+	}
+	server := newTokenServer(t, true)
+	home := t.TempDir()
+	path := writeLogin(t, home, "rt-1", expired())
+	dir := filepath.Dir(path)
+	store := &credstore.Store{Path: path, LockTimeout: 100 * time.Millisecond}
+	request := credstore.Request{Workspace: "main", TokenURL: server.URL + "/v0/oauth/token", Held: blaxel.Credentials{AccessToken: expired(), RefreshToken: "rt-1"}}
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	first, err := store.Refresh(context.Background(), request)
+	require.Error(t, err, "the save fails")
+	assert.Equal(t, "rt-2", first.RefreshToken)
+	require.NoError(t, os.Chmod(dir, 0o700))
+	request.Force = true
+	request.Held.AccessToken = first.AccessToken
+	second, err := store.Refresh(context.Background(), request)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"rt-1", "rt-2"}, server.redemptions())
+	assert.Equal(t, "rt-3", second.RefreshToken)
+	assert.Equal(t, "rt-3", storedLogin(t, home).RefreshToken)
 }

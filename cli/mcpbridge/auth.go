@@ -303,8 +303,6 @@ func (a *bridgeAuth) refresh(ctx context.Context, workspace string, c blaxel.Cre
 	switch {
 	case errors.Is(err, credstore.ErrInvalidGrant):
 		return "", errNotLoggedIn
-	case errors.Is(err, credstore.ErrLockTimeout):
-		return "", errors.New("another bl process is refreshing the login; retry shortly")
 	case err != nil && refreshed.AccessToken == "":
 		if status := (*credstore.StatusError)(nil); errors.As(err, &status) {
 			return "", fmt.Errorf("token endpoint answered HTTP %d; retry shortly", status.Status)

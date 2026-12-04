@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	blaxel "github.com/blaxel-ai/sdk-go"
@@ -27,8 +28,8 @@ import (
 var (
 	// ErrInvalidGrant means the server refused the refresh token: the login is gone.
 	ErrInvalidGrant = errors.New("the refresh token was refused")
-	// ErrLockTimeout means another process held the login lock for too long.
-	ErrLockTimeout = errors.New("timed out waiting for another bl process to refresh the login")
+	// ErrLockTimeout is internal: after the wait, callers go ahead unlocked.
+	ErrLockTimeout = errors.New("timed out waiting for another process to refresh the login")
 )
 
 // StatusError is a token endpoint answer other than success or a refused grant.
@@ -44,8 +45,10 @@ type Doer interface {
 // Store is the shared config file and how to reach its token endpoint.
 type Store struct {
 	// Path is the config file; the lock is the sibling Path+".lock".
-	Path        string
-	Client      Doer
+	Path   string
+	Client Doer
+	// LockTimeout is how long to wait for the lock before going ahead without
+	// it; 10s when zero.
 	LockTimeout time.Duration
 	Now         func() time.Time
 }
@@ -79,30 +82,41 @@ func (s *Store) now() time.Time {
 	return time.Now()
 }
 
-// Refresh returns a usable login for r.Workspace. Under the file lock it
+// Refresh returns a usable login for r.Workspace. Under the lock file it
 // re-reads the config, reuses a token another process already saved, and
 // otherwise redeems the stored refresh token once and saves a rotated one.
 // The returned credentials always carry the access token to use.
 func (s *Store) Refresh(ctx context.Context, r Request) (blaxel.Credentials, error) {
-	timeout := s.LockTimeout
-	if timeout <= 0 {
-		timeout = 45 * time.Second
-	}
-	unlock, err := lockFile(ctx, s.Path+".lock", timeout)
+	unlock, err := s.lock(ctx)
 	if err != nil {
 		return blaxel.Credentials{}, err
 	}
 	defer unlock()
 
-	creds := r.Held
 	stored, found, err := s.read(r.Workspace)
 	if err != nil {
 		return blaxel.Credentials{}, err
 	}
-	if found && stored.RefreshToken != "" {
-		creds = stored
-		if Fresh(stored.AccessToken, s.now()) && (!r.Force || stored.AccessToken != r.Held.AccessToken) {
-			return stored, nil
+	// Take the file's refresh token only if it changed since this process last
+	// saw it: after a failed save the file still holds a spent token, and
+	// redeeming it again would make the server revoke its successor.
+	key := s.Path + "\x00" + r.Workspace
+	creds, fileToken := r.Held, ""
+	if found {
+		fileToken = stored.RefreshToken
+	}
+	if kept, ok := unsaved.get(key); ok && kept.fileToken == fileToken {
+		creds = kept.creds
+		if Fresh(creds.AccessToken, s.now()) && (!r.Force || creds.AccessToken != r.Held.AccessToken) {
+			return creds, nil
+		}
+	} else {
+		unsaved.forget(key)
+		if found && stored.RefreshToken != "" {
+			creds = stored
+			if Fresh(stored.AccessToken, s.now()) && (!r.Force || stored.AccessToken != r.Held.AccessToken) {
+				return stored, nil
+			}
 		}
 	}
 	if creds.RefreshToken == "" {
@@ -123,13 +137,49 @@ func (s *Store) Refresh(ctx context.Context, r Request) (blaxel.Credentials, err
 	}
 	creds.RefreshToken = answer.RefreshToken
 	if !found {
+		unsaved.keep(key, fileToken, creds)
 		return creds, nil
 	}
-	if err := s.save(r.Workspace, sent, creds); err != nil {
+	if err := s.save(r.Workspace, fileToken, creds); err != nil {
 		// The old token is spent: keep the new one in memory so this process still works.
+		unsaved.keep(key, fileToken, creds)
 		return creds, fmt.Errorf("refreshed the login but could not save it: %w", err)
 	}
+	unsaved.forget(key)
 	return creds, nil
+}
+
+// unsaved holds, per config file and workspace, a rotated login this process
+// could not save, with the refresh token the file held at that time.
+var unsaved = &unsavedLogins{entries: map[string]unsavedLogin{}}
+
+type unsavedLogin struct {
+	fileToken string
+	creds     blaxel.Credentials
+}
+
+type unsavedLogins struct {
+	mu      sync.Mutex
+	entries map[string]unsavedLogin
+}
+
+func (u *unsavedLogins) get(key string) (unsavedLogin, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	login, ok := u.entries[key]
+	return login, ok
+}
+
+func (u *unsavedLogins) keep(key, fileToken string, creds blaxel.Credentials) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.entries[key] = unsavedLogin{fileToken: fileToken, creds: creds}
+}
+
+func (u *unsavedLogins) forget(key string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delete(u.entries, key)
 }
 
 type tokenAnswer struct {
@@ -205,7 +255,7 @@ func (s *Store) read(workspace string) (blaxel.Credentials, bool, error) {
 
 // save rewrites only this workspace's tokens, keeping every other field and
 // comment, and replaces the file atomically.
-func (s *Store) save(workspace, previousRefresh string, c blaxel.Credentials) error {
+func (s *Store) save(workspace, fileToken string, c blaxel.Credentials) error {
 	data, err := os.ReadFile(s.Path)
 	if err != nil {
 		return err
@@ -219,7 +269,7 @@ func (s *Store) save(workspace, previousRefresh string, c blaxel.Credentials) er
 		return errors.New("the workspace is no longer in the config file")
 	}
 	// Another login may have replaced this one while we redeemed; never overwrite it.
-	if current := mappingValue(credentials, "refresh_token"); current != nil && current.Value != previousRefresh {
+	if current := mappingValue(credentials, "refresh_token"); current != nil && current.Value != fileToken {
 		return errors.New("the login changed while refreshing")
 	}
 	setScalar(credentials, "access_token", c.AccessToken, "!!str")
@@ -338,11 +388,7 @@ func jwtLifetime(token string) (issued, expires time.Time, ok bool) {
 // Locked runs fn while holding the login lock, for writers such as bl login
 // that replace a login a concurrent refresh could otherwise overwrite.
 func (s *Store) Locked(ctx context.Context, fn func() error) error {
-	timeout := s.LockTimeout
-	if timeout <= 0 {
-		timeout = 45 * time.Second
-	}
-	unlock, err := lockFile(ctx, s.Path+".lock", timeout)
+	unlock, err := s.lock(ctx)
 	if err != nil {
 		return err
 	}
