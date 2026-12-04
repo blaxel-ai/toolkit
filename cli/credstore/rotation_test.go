@@ -226,6 +226,7 @@ func TestRotationSavesOnlyTheRefreshedLogin(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	config, err := blaxel.LoadConfig()
 	require.NoError(t, err)
 	assert.Equal(t, "main", config.Context.Workspace)
