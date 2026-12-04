@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	blaxel "github.com/blaxel-ai/sdk-go"
+	"github.com/blaxel-ai/toolkit/cli/credstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -37,6 +40,7 @@ func tokenResponse(status int, body string) *http.Response {
 // transport, with the origin pinned to a stored prod environment.
 func testBridgeAuth(transport http.RoundTripper, workspaces ...blaxel.WorkspaceConfig) *bridgeAuth {
 	a := newBridgeAuth("main")
+	a.store = &credstore.Store{Path: filepath.Join(os.TempDir(), "bl-bridge-test-absent", "config.yaml")}
 	a.env = func(string) string { return "" }
 	a.loadConfig = func() (blaxel.Config, error) { return blaxel.Config{Workspaces: workspaces}, nil }
 	a.client = &http.Client{Transport: transport}
@@ -269,4 +273,61 @@ func TestBridgeAuthRereadsAPartialConfigOnce(t *testing.T) {
 	_, err := a.resolve(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, 2, reads)
+}
+
+// Two bridges sharing one login (two agents) with a rotating token server:
+// the refresh token is redeemed once and the rotated one is saved for bl.
+func TestTwoBridgesShareOneRotatedLogin(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("BL_API_KEY", "")
+	t.Setenv("BL_CLIENT_CREDENTIALS", "")
+	now := time.Now()
+	require.NoError(t, blaxel.WriteConfig(blaxel.Config{
+		Context: blaxel.ContextConfig{Workspace: "main"},
+		Workspaces: []blaxel.WorkspaceConfig{{Name: "main", Credentials: blaxel.Credentials{
+			AccessToken: bridgeJWT(now.Add(-2*time.Hour), now.Add(-time.Hour)), RefreshToken: "rt-1", DeviceCode: "device-1",
+		}}},
+	}))
+	var mu sync.Mutex
+	var redeemed []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var grant map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&grant)
+		time.Sleep(100 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		redeemed = append(redeemed, grant["refresh_token"])
+		if grant["refresh_token"] != "rt-1" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"rt-2"}`, bridgeJWT(time.Now(), time.Now().Add(time.Hour)))
+	}))
+	defer server.Close()
+
+	headers := make([]string, 2)
+	var wg sync.WaitGroup
+	for i := range headers {
+		a := newBridgeAuth("")
+		a.env = func(string) string { return "" }
+		a.client, a.baseURL, a.pinnedEnv = server.Client(), server.URL+"/v0", "prod"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := a.resolve(context.Background())
+			assert.NoError(t, err)
+			headers[i] = c.headers["Authorization"]
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, []string{"rt-1"}, redeemed)
+	assert.Equal(t, headers[0], headers[1])
+	saved, err := blaxel.LoadCredentials("main")
+	require.NoError(t, err)
+	assert.Equal(t, "rt-2", saved.RefreshToken)
+	assert.Equal(t, "device-1", saved.DeviceCode)
 }

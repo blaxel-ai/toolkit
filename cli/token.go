@@ -77,7 +77,8 @@ export TOKEN=$(bl token)
 			}
 
 			// Get workspace to check if access is allowed + it refreshes the token if needed.
-			client, err := blaxel.NewClientFromConfig(workspace)
+			blaxel.InitializeEnvironment(workspace)
+			client, err := blaxel.NewClientFromConfig(workspace, core.RotationSafeClientOptions(context.Background(), workspace)...)
 			if err != nil {
 				err := fmt.Errorf("failed to create client for workspace '%s': %w", workspace, err)
 				core.PrintError("token", err)
