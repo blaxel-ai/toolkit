@@ -16,6 +16,7 @@ import (
 	"time"
 
 	blaxel "github.com/blaxel-ai/sdk-go"
+	"github.com/blaxel-ai/toolkit/cli/credstore"
 	"gopkg.in/yaml.v3"
 )
 
@@ -35,12 +36,14 @@ type mcpAuthenticator interface {
 // mcpExchangeCooldown is how long a failed token exchange is not repeated.
 const mcpExchangeCooldown = 5 * time.Second
 
-// Each process re-reads credentials and keeps refreshed tokens only in memory.
+// Each process re-reads credentials before each refresh. Device-login refreshes
+// go through the shared config lock and save a rotated refresh token there.
 // The context-aware gate serializes refreshes without blocking cancelled callers.
 type bridgeAuth struct {
 	explicit   string // --workspace or BL_WORKSPACE
 	env        func(string) string
 	loadConfig func() (blaxel.Config, error)
+	store      *credstore.Store // nil: refreshed tokens stay in memory
 	client     *http.Client
 	now        func() time.Time
 	once       sync.Once
@@ -62,7 +65,8 @@ type bridgeAuth struct {
 }
 
 func newBridgeAuth(workspace string) *bridgeAuth {
-	return &bridgeAuth{explicit: workspace, env: os.Getenv, loadConfig: loadBridgeConfig, client: newMCPHTTPClient(), now: time.Now}
+	store, _ := credstore.Default()
+	return &bridgeAuth{explicit: workspace, env: os.Getenv, loadConfig: loadBridgeConfig, store: store, client: newMCPHTTPClient(), now: time.Now}
 }
 
 // Unlike SDK LoadConfig, malformed/partial YAML is not silently an empty login.
@@ -160,7 +164,7 @@ func (a *bridgeAuth) resolve(ctx context.Context) (mcpCredentials, error) {
 	} else if a.pinnedEnv != storedEnv {
 		return mcpCredentials{}, errors.New("the pinned workspace environment changed; restart or reconnect this agent")
 	}
-	authorization, err := a.authorization(ctx, c)
+	authorization, err := a.authorization(ctx, workspace, c)
 	if err != nil {
 		return mcpCredentials{}, err
 	}
@@ -202,7 +206,7 @@ func credentialsFingerprint(c blaxel.Credentials) string {
 	return strings.Join([]string{c.APIKey, c.AccessToken, c.RefreshToken, c.DeviceCode, c.ClientCredentials}, "\x00")
 }
 
-func (a *bridgeAuth) authorization(ctx context.Context, c blaxel.Credentials) (string, error) {
+func (a *bridgeAuth) authorization(ctx context.Context, workspace string, c blaxel.Credentials) (string, error) {
 	fp := credentialsFingerprint(c)
 	forced := a.forced == fp
 	if forced && (c.APIKey != "" || (c.RefreshToken == "" && (c.ClientCredentials == "" || c.AccessToken != ""))) {
@@ -236,7 +240,7 @@ func (a *bridgeAuth) authorization(ctx context.Context, c blaxel.Credentials) (s
 		return "Bearer " + token, nil
 	}
 	if c.RefreshToken != "" {
-		token, err := a.accessToken(ctx, c)
+		token, err := a.accessToken(ctx, workspace, c)
 		if err != nil {
 			return "", err
 		}
@@ -257,7 +261,7 @@ func (a *bridgeAuth) cache(fp, token string) {
 	a.cached.refreshToken, a.cached.accessToken, a.cached.issued, a.cached.expires = fp, token, issued, expires
 }
 
-func (a *bridgeAuth) accessToken(ctx context.Context, c blaxel.Credentials) (string, error) {
+func (a *bridgeAuth) accessToken(ctx context.Context, workspace string, c blaxel.Credentials) (string, error) {
 	now := a.now()
 	fp := credentialsFingerprint(c)
 	forced := a.forced == fp
@@ -269,7 +273,7 @@ func (a *bridgeAuth) accessToken(ctx context.Context, c blaxel.Credentials) (str
 	if !forced && ok && tokenFresh(issued, expires, now) {
 		return token, nil
 	}
-	refreshed, err := a.refresh(ctx, c)
+	refreshed, err := a.refresh(ctx, workspace, c, forced)
 	if err != nil {
 		// A transient failure is not a logout: keep using a token that is still valid.
 		if !forced && !errors.Is(err, errNotLoggedIn) && ok && now.Before(expires) {
@@ -282,23 +286,58 @@ func (a *bridgeAuth) accessToken(ctx context.Context, c blaxel.Credentials) (str
 	return refreshed, nil
 }
 
-func (a *bridgeAuth) refresh(ctx context.Context, c blaxel.Credentials) (string, error) {
-	return a.exchange(ctx, map[string]string{"grant_type": "refresh_token", "refresh_token": c.RefreshToken, "client_id": "blaxel", "device_code": c.DeviceCode})
+func (a *bridgeAuth) refresh(ctx context.Context, workspace string, c blaxel.Credentials, forced bool) (token string, err error) {
+	if a.store == nil {
+		return a.exchange(ctx, map[string]string{"grant_type": "refresh_token", "refresh_token": c.RefreshToken, "client_id": "blaxel", "device_code": c.DeviceCode})
+	}
+	if err := a.cooldown(c.RefreshToken + "\x00blaxel\x00"); err != nil {
+		return "", err
+	}
+	defer a.remember(ctx, c.RefreshToken+"\x00blaxel\x00", &err)
+	store := *a.store
+	store.Now = a.now
+	store.Client = doerFunc(func(r *http.Request) (*http.Response, error) { return doMCPRequest(a.client, r) })
+	ctx, cancel := context.WithTimeout(ctx, mcpRefreshTimeout)
+	defer cancel()
+	refreshed, err := store.Refresh(ctx, credstore.Request{Workspace: workspace, TokenURL: a.baseURL + "/oauth/token", Held: c, Force: forced})
+	switch {
+	case errors.Is(err, credstore.ErrInvalidGrant):
+		return "", errNotLoggedIn
+	case err != nil && refreshed.AccessToken == "":
+		if status := (*credstore.StatusError)(nil); errors.As(err, &status) {
+			return "", fmt.Errorf("token endpoint answered HTTP %d; retry shortly", status.Status)
+		}
+		return "", errors.New("cannot refresh the bl login right now; retry shortly")
+	}
+	// A failed save still returns the new token: the old refresh token is spent.
+	return refreshed.AccessToken, nil
+}
+
+type doerFunc func(*http.Request) (*http.Response, error)
+
+func (f doerFunc) Do(r *http.Request) (*http.Response, error) { return f(r) }
+
+// One failure is remembered briefly, so every call does not retry it.
+func (a *bridgeAuth) cooldown(key string) error {
+	if a.failed.grant == key && a.now().Before(a.failed.until) {
+		return a.failed.err
+	}
+	return nil
+}
+
+func (a *bridgeAuth) remember(caller context.Context, key string, err *error) {
+	if *err != nil && caller.Err() == nil {
+		a.failed.grant, a.failed.until, a.failed.err = key, a.now().Add(mcpExchangeCooldown), *err
+	}
 }
 
 // All grants use our hardened HTTP client, never the SDK's global OAuth cache.
 func (a *bridgeAuth) exchange(ctx context.Context, grant map[string]string) (token string, err error) {
-	// One failure is remembered briefly, so every call does not retry it.
 	key := grant["refresh_token"] + "\x00" + grant["client_id"] + "\x00" + grant["client_secret"]
-	if a.failed.grant == key && a.now().Before(a.failed.until) {
-		return "", a.failed.err
+	if err := a.cooldown(key); err != nil {
+		return "", err
 	}
-	caller := ctx
-	defer func() {
-		if err != nil && caller.Err() == nil {
-			a.failed.grant, a.failed.until, a.failed.err = key, a.now().Add(mcpExchangeCooldown), err
-		}
-	}()
+	defer a.remember(ctx, key, &err)
 	bodyGrant := grant
 	if grant["grant_type"] == "client_credentials" {
 		bodyGrant = map[string]string{"grant_type": "client_credentials"}

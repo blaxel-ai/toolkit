@@ -299,7 +299,7 @@ func TestBridgeRedirectsDoNotLeakCredentials(t *testing.T) {
 	answers := runBridge(t, newMCPBridge(a), `{"jsonrpc":"2.0","id":1,"method":"tools/call"}`)
 	_, isError := toolText(t, answerFor(t, answers, 1))
 	assert.True(t, isError)
-	_, err := a.refresh(context.Background(), blaxel.Credentials{RefreshToken: "fake-refresh"})
+	_, err := a.refresh(context.Background(), "main", blaxel.Credentials{RefreshToken: "fake-refresh"}, false)
 	require.Error(t, err)
 	assert.Zero(t, leaks.Load(), "neither the bearer token nor a token grant reaches a redirect target")
 }
