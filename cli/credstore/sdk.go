@@ -32,6 +32,9 @@ func NewSDKClient(store *Store, workspace string) *SDKClient {
 		t.ResponseHeaderTimeout = 10 * time.Minute
 		next.Transport = t
 	}
+	if store != nil {
+		store.remember(workspace)
+	}
 	return &SDKClient{Store: store, Workspace: workspace, Next: next}
 }
 
@@ -57,7 +60,10 @@ func (c *SDKClient) Do(r *http.Request) (*http.Response, error) {
 		RefreshToken string `json:"refresh_token"`
 		DeviceCode   string `json:"device_code"`
 	}
-	if json.Unmarshal(body, &grant) != nil || grant.GrantType != "refresh_token" || grant.RefreshToken == "" {
+	// A token this process never saw for the workspace's file login belongs to
+	// another login (in-memory credentials, another workspace): leave it alone.
+	if json.Unmarshal(body, &grant) != nil || grant.GrantType != "refresh_token" || grant.RefreshToken == "" ||
+		!c.Store.owns(c.Workspace, grant.RefreshToken) {
 		return c.next().Do(r)
 	}
 	store := *c.Store

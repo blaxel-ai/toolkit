@@ -1,7 +1,10 @@
 package credstore
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -10,15 +13,18 @@ import (
 )
 
 // The lock protocol is shared with sdk-go, sdk-typescript and sdk-python, so
-// every client excludes every other: an O_EXCL lock file holding the pid,
-// released by unlinking it, and stale once its mtime is older than staleLock.
+// every client excludes every other: an O_EXCL lock file holding
+// "<pid> <unix-ms> <random>", stale once its mtime is older than staleLock, and
+// released by unlinking it only while it still holds this holder's content.
 const (
 	defaultLockWait = 10 * time.Second
 	staleLock       = 30 * time.Second
+	lockPoll        = 50 * time.Millisecond
 )
 
-// lockFile creates path exclusively and returns a function that unlinks it.
-// After timeout it returns ErrLockTimeout and the caller goes ahead unlocked.
+// lockFile creates path exclusively and returns a function that unlinks it if
+// no other client has replaced it since. After timeout it returns
+// ErrLockTimeout and the caller goes ahead unlocked.
 func lockFile(ctx context.Context, path string, timeout time.Duration) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
@@ -27,9 +33,10 @@ func lockFile(ctx context.Context, path string, timeout time.Duration) (func(), 
 	for {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			owner := lockContent()
+			_, _ = f.Write(owner)
 			_ = f.Close()
-			return func() { _ = os.Remove(path) }, nil
+			return func() { releaseLock(path, owner) }, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, err
@@ -44,8 +51,22 @@ func lockFile(ctx context.Context, path string, timeout time.Duration) (func(), 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(20 * time.Millisecond):
+		case <-time.After(lockPoll):
 		}
+	}
+}
+
+func lockContent() []byte {
+	random := make([]byte, 8)
+	_, _ = rand.Read(random)
+	return fmt.Appendf(nil, "%d %d %s\n", os.Getpid(), time.Now().UnixMilli(), hex.EncodeToString(random))
+}
+
+// releaseLock leaves a lock that another client took after breaking ours as
+// stale; removing it would let a third client in beside that holder.
+func releaseLock(path string, owner []byte) {
+	if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, owner) {
+		_ = os.Remove(path)
 	}
 }
 

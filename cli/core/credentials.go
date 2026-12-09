@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"os"
 	"time"
 
 	blaxel "github.com/blaxel-ai/sdk-go"
@@ -19,6 +20,10 @@ func rotationSafeClientOptions(workspace string) []option.RequestOption {
 // RotationSafeClientOptions is for commands that build their own SDK client
 // from the config file. Call it after blaxel.InitializeEnvironment.
 func RotationSafeClientOptions(ctx context.Context, workspace string) []option.RequestOption {
+	// These override the file login in sdk-go, so there is no file login to guard.
+	if os.Getenv("BL_API_KEY") != "" || os.Getenv("BL_CLIENT_CREDENTIALS") != "" {
+		return nil
+	}
 	store, err := credstore.Default()
 	if err != nil || workspace == "" {
 		return nil

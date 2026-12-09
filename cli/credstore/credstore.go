@@ -104,6 +104,7 @@ func (s *Store) Refresh(ctx context.Context, r Request) (blaxel.Credentials, err
 	creds, fileToken := r.Held, ""
 	if found {
 		fileToken = stored.RefreshToken
+		known.add(key, fileToken)
 	}
 	if kept, ok := unsaved.get(key); ok && kept.fileToken == fileToken {
 		creds = kept.creds
@@ -136,6 +137,7 @@ func (s *Store) Refresh(ctx context.Context, r Request) (blaxel.Credentials, err
 		return creds, nil
 	}
 	creds.RefreshToken = answer.RefreshToken
+	known.add(key, creds.RefreshToken)
 	if !found {
 		unsaved.keep(key, fileToken, creds)
 		return creds, nil
@@ -147,6 +149,46 @@ func (s *Store) Refresh(ctx context.Context, r Request) (blaxel.Credentials, err
 	}
 	unsaved.forget(key)
 	return creds, nil
+}
+
+// known holds, per config file and workspace, every refresh token this
+// process has read from the file or received from the server.
+var known = &knownTokens{tokens: map[string]map[string]bool{}}
+
+type knownTokens struct {
+	mu     sync.Mutex
+	tokens map[string]map[string]bool
+}
+
+func (k *knownTokens) add(key, token string) {
+	if token == "" {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.tokens[key] == nil {
+		k.tokens[key] = map[string]bool{}
+	}
+	k.tokens[key][token] = true
+}
+
+func (k *knownTokens) has(key, token string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.tokens[key][token]
+}
+
+// owns reports whether refreshToken belongs to the workspace's login in this
+// file, as read or rotated by this process.
+func (s *Store) owns(workspace, refreshToken string) bool {
+	return known.has(s.Path+"\x00"+workspace, refreshToken)
+}
+
+// remember records the workspace's current refresh token in the file.
+func (s *Store) remember(workspace string) {
+	if stored, found, err := s.read(workspace); err == nil && found {
+		known.add(s.Path+"\x00"+workspace, stored.RefreshToken)
+	}
 }
 
 // unsaved holds, per config file and workspace, a rotated login this process
@@ -182,6 +224,9 @@ func (u *unsavedLogins) forget(key string) {
 	delete(u.entries, key)
 }
 
+// redeemTimeout caps a token request. It is a variable so a test can shorten it.
+var redeemTimeout = 15 * time.Second
+
 type tokenAnswer struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
@@ -195,6 +240,9 @@ func (s *Store) redeem(ctx context.Context, tokenURL string, c blaxel.Credential
 		grant["device_code"] = c.DeviceCode
 	}
 	body, _ := json.Marshal(grant)
+	// The lock is held during this request; keep it well under staleLock.
+	ctx, cancel := context.WithTimeout(ctx, redeemTimeout)
+	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, bytes.NewReader(body))
 	if err != nil {
 		return tokenAnswer{}, errors.New("invalid token endpoint")

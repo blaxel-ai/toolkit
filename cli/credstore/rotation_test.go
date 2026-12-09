@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -343,15 +344,71 @@ func TestLockFileHoldsThePidAndIsRemovedOnRelease(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	assert.Equal(t, fmt.Sprintf("%d\n", os.Getpid()), content)
+	assert.Regexp(t, fmt.Sprintf(`^%d \d{13} [0-9a-f]{16}\n$`, os.Getpid()), content)
 	assert.NoFileExists(t, path+".lock")
+}
+
+// After a holder's lock goes stale and another client takes the lock, the old
+// holder's release must not delete the new holder's lock.
+func TestReleaseLeavesALockThatAnotherClientTookOver(t *testing.T) {
+	path := writeLogin(t, t.TempDir(), "rt-1", expired())
+	store := &credstore.Store{Path: path}
+
+	err := store.Locked(context.Background(), func() error {
+		return os.WriteFile(path+".lock", []byte("4242 1700000000000 0123456789abcdef\n"), 0o600)
+	})
+
+	require.NoError(t, err)
+	content, err := os.ReadFile(path + ".lock")
+	require.NoError(t, err)
+	assert.Equal(t, "4242 1700000000000 0123456789abcdef\n", string(content))
+}
+
+// A token endpoint that never answers must not hold the lock until it goes
+// stale: the request is cut off and the lock is released.
+func TestUnansweredTokenRequestIsCutOffAndReleasesTheLock(t *testing.T) {
+	credstore.SetRedeemTimeout(t, 300*time.Millisecond)
+	hung := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hung.Close)
+	path := writeLogin(t, t.TempDir(), "rt-1", expired())
+	store := &credstore.Store{Path: path}
+	started := time.Now()
+
+	_, err := store.Refresh(context.Background(), credstore.Request{Workspace: "main", TokenURL: hung.URL + "/v0/oauth/token", Held: blaxel.Credentials{RefreshToken: "rt-1"}})
+
+	require.Error(t, err)
+	assert.Less(t, time.Since(started), 5*time.Second)
+	assert.NoFileExists(t, path+".lock")
+}
+
+// A refresh the SDK sends for a login that is not the workspace's file login
+// (in-memory credentials, another workspace) goes to the server unchanged.
+func TestSDKRefreshOfAnotherLoginIsNotAnsweredFromTheConfig(t *testing.T) {
+	server := newTokenServer(t, true)
+	home := t.TempDir()
+	path := writeLogin(t, home, "rt-1", expired())
+	client := credstore.NewSDKClient(&credstore.Store{Path: path}, "main")
+	request, err := http.NewRequest(http.MethodPost, server.URL+"/v0/oauth/token",
+		strings.NewReader(`{"grant_type":"refresh_token","refresh_token":"rt-memory","client_id":"blaxel"}`))
+	require.NoError(t, err)
+
+	response, err := client.Do(request)
+
+	require.NoError(t, err)
+	_ = response.Body.Close()
+	assert.Equal(t, http.StatusOK, response.StatusCode)
+	assert.Equal(t, []string{"rt-memory"}, server.redemptions())
+	assert.Equal(t, "rt-1", storedLogin(t, home).RefreshToken)
 }
 
 func TestStaleLockFileIsReplaced(t *testing.T) {
 	server := newTokenServer(t, true)
 	home := t.TempDir()
 	path := writeLogin(t, home, "rt-1", expired())
-	require.NoError(t, os.WriteFile(path+".lock", []byte("99999\n"), 0o600))
+	require.NoError(t, os.WriteFile(path+".lock", []byte("99999 1700000000000 0123456789abcdef\n"), 0o600))
 	old := time.Now().Add(-31 * time.Second)
 	require.NoError(t, os.Chtimes(path+".lock", old, old))
 	store := &credstore.Store{Path: path}
