@@ -230,6 +230,16 @@ func TestGoosePreservesCommentsAndRejectsAmbiguousYAML(t *testing.T) {
 	}
 }
 
+func TestGooseKeepsACRLFConfigLayout(t *testing.T) {
+	e := testMCPEnv(t.TempDir(), map[string]string{}, &[]fakeCommand{}, "", nil)
+	target := MCPTargets["goose"]
+	file := target.File(e)
+	writeTestFile(t, file, "# my settings\r\ntheme: dark # keep this\r\n")
+	_, err := addMCPServer(context.Background(), e, target, testResourceServer)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(readTestFile(t, file), "# my settings\ntheme: dark # keep this\nextensions:\n"), readTestFile(t, file))
+}
+
 func TestAmpUsesXDGConfigHome(t *testing.T) {
 	home := t.TempDir()
 	env := map[string]string{"XDG_CONFIG_HOME": filepath.Join(home, "xdg")}
