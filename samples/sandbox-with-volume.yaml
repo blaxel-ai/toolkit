@@ -9,10 +9,9 @@ spec:
     - name: my-volume
       mountPath: /data
   runtime:
-    image: blaxel/dev-base:latest
+    image: blaxel/base-image:latest
     ports:
       - name: sandbox-api
         target: 8080
         protocol: HTTP
-    generation: mk3
     memory: 4096

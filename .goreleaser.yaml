@@ -25,6 +25,7 @@ builds:
       - -X main.commit={{.Commit}}
       - -X main.date={{.Date}}
       - -X main.sentryDSN={{ .Env.SENTRY_DSN }}
+      - -X main.posthogKey={{ if index .Env "POSTHOG_KEY" }}{{ .Env.POSTHOG_KEY }}{{ end }}
     goos:
       - linux
       - windows
@@ -62,7 +63,16 @@ release:
 
 brews:
   - name: blaxel
-    caveats: Blaxel is a tool to ship AI agents that never slack.
+    caveats: |
+      Blaxel is a tool to ship AI agents that never slack.
+
+      Finish setting up Blaxel: install the skills and MCP servers for your
+      coding agents (Claude Code, Codex, Cursor, ...) and log in:
+        bl setup
+
+      Otherwise the Blaxel skills are installed the first time you run any bl
+      command after installation or upgrade (BL_INSTALL_SKILLS=false skips them).
+      bl upgrade also refreshes the skills. Installation failures never block the CLI.
     homepage: "https://www.blaxel.ai"
     skip_upload: auto
     install: |
@@ -72,4 +82,4 @@ brews:
       owner: "{{ .Env.GITHUB_REPOSITORY_OWNER }}"
       name: homebrew-blaxel
       pull_request:
-        enabled: true
+        enabled: false

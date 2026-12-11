@@ -1,14 +1,12 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
 
+	blaxel "github.com/blaxel-ai/sdk-go"
 	"github.com/blaxel-ai/toolkit/cli/core"
 	"github.com/spf13/cobra"
 )
@@ -30,7 +28,10 @@ func parseImageRef(ref string) (resourceType, imageName, tag string, err error) 
 	// Split resourceType/imageName
 	imageParts := strings.SplitN(imageRef, "/", 2)
 	if len(imageParts) != 2 {
-		return "", "", "", fmt.Errorf("invalid image reference format. Expected 'resourceType/imageName' or 'resourceType/imageName:tag', got '%s'", ref)
+		return "", "", "", core.MarkExpectedError(
+			fmt.Errorf("invalid image reference format. Expected 'resourceType/imageName' or 'resourceType/imageName:tag', got '%s'", ref),
+			core.CLIErrorValidation,
+		)
 	}
 
 	resourceType = imageParts[0]
@@ -40,189 +41,121 @@ func parseImageRef(ref string) (resourceType, imageName, tag string, err error) 
 }
 
 func GetImagesCmd() *cobra.Command {
+	opts := imageListOptions{}
 	cmd := &cobra.Command{
-		Use:     "image [resourceType/imageName[:tag]]",
-		Aliases: []string{"images", "img"},
-		Short:   "Get image information",
-		Long: `Get information about container images.
+		Use: "image [resourceType/imageName[:tag]]", Aliases: []string{"images", "img"},
+		Short:             "List image summaries or image tags with cursor pagination",
+		ValidArgsFunction: GetImageValidArgsFunction(), Args: cobra.MaximumNArgs(1),
+		Long: `List one page of image repository summaries, or one page of tags for a named image.
+Use --cursor to continue a listing and --all to fetch every page. Empty pages
+may still have a next cursor. Repository summaries retain total size, tag count,
+status and last deployment time without downloading their tags.
 
-Usage patterns:
-  bl get images                          List all images (without tags)
-  bl get image agent/my-image            Get image details with all tags
-  bl get image agent/my-image:v1.0       Get specific tag information
+Search uses a case-sensitive name prefix. Search results are ordered by name
+ascending. Tag pages support name:asc and name:desc only.
 
-The image reference format is: resourceType/imageName[:tag]
-- resourceType: The type of resource (e.g., agent, function, job)
-- imageName: The name of the image
-- tag: Optional tag to filter for a specific version`,
-		Example: `  # List all images
-  bl get images
-
-  # Get all tags for a specific image
-  bl get image agent/my-agent
-
-  # Get a specific tag
-  bl get image agent/my-agent:latest
-
-  # Use different output formats
-  bl get images -o json
-  bl get image agent/my-agent -o pretty`,
-		Run: func(cmd *cobra.Command, args []string) {
-			if len(args) == 0 {
-				// List all images
-				ListAllImages()
-				return
-			}
-
-			if len(args) != 1 {
-				err := fmt.Errorf("expected zero or one argument\nUsage: bl get image [resourceType/imageName[:tag]]")
-				fmt.Println(err)
-				core.ExitWithError(err)
-			}
-
-			// Parse the image reference
-			resourceType, imageName, tag, err := parseImageRef(args[0])
-			if err != nil {
-				fmt.Printf("Error: %v\n", err)
-				core.ExitWithError(err)
-			}
-
-			getImage(resourceType, imageName, tag)
-		},
+--latest inspects every tag page and prints the most recently created tag reference.`,
+		Example: `  bl get images --limit 100
+  bl get images --q base --sort name:asc
+  bl get image sandbox/base --limit 20
+  bl get image sandbox/base --cursor CURSOR
+  bl get image sandbox/base:v1
+  bl get image sandbox/base --all
+  bl get image sandbox/base --latest`,
+		RunE: func(cmd *cobra.Command, args []string) error { return runGetImages(cmd, args, opts) },
 	}
+	cmd.Flags().IntVar(&opts.limit, "limit", imagePageLimit, "Maximum items per page (1-100)")
+	cmd.Flags().StringVar(&opts.cursor, "cursor", "", "Cursor from the previous page; keep the same search and sort")
+	cmd.Flags().BoolVar(&opts.all, "all", false, "Fetch all pages instead of a single page")
+	cmd.Flags().StringVar(&opts.sort, "sort", "", "Sort: name:asc, name:desc, createdAt:asc or createdAt:desc (tags: name only)")
+	cmd.Flags().StringVar(&opts.query, "q", "", "Filter by a case-sensitive image or tag name prefix")
+	cmd.Flags().StringVar(&opts.source, "source-workspace", "", "Owner workspace of a shared image (named images only)")
+	cmd.Flags().BoolVar(&opts.latest, "latest", false, "Return the most recent tag by creation time (reads all tag pages)")
 	return cmd
 }
 
-// ListAllImages lists all images without their tags
-func ListAllImages() {
-	ctx := context.Background()
+func runGetImages(cmd *cobra.Command, args []string, opts imageListOptions) error {
+	if opts.limit < 1 || opts.limit > imagePageLimit {
+		return fmt.Errorf("--limit must be between 1 and 100")
+	}
+	if opts.latest && (len(args) != 1 || opts.cursor != "" || opts.query != "" || opts.sort != "" || opts.all) {
+		return fmt.Errorf("--latest requires one image and cannot be combined with --cursor, --q, --sort or --all")
+	}
+	if len(args) == 0 && opts.source != "" {
+		return fmt.Errorf("--source-workspace requires a named image")
+	}
+	ctx := cmd.Context()
 	client := core.GetClient()
-
-	response, err := client.ListImages(ctx)
-	if err != nil {
-		err = fmt.Errorf("error listing images: %v", err)
-		fmt.Println(err)
-		core.ExitWithError(err)
-	}
-	defer func() { _ = response.Body.Close() }()
-
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, response.Body); err != nil {
-		err = fmt.Errorf("error reading response: %v", err)
-		fmt.Println(err)
-		core.ExitWithError(err)
-	}
-
-	if response.StatusCode == 404 {
-		// No images found - return empty list
-		resource := getImageResource()
-		core.Output(*resource, []interface{}{}, core.GetOutputFormat())
-		return
-	}
-
-	if response.StatusCode >= 400 {
-		err := fmt.Errorf("error listing images: %s", buf.String())
-		fmt.Println(err)
-		core.ExitWithError(err)
-	}
-
-	// Parse the response
-	var images []interface{}
-	if err := json.Unmarshal(buf.Bytes(), &images); err != nil {
-		err = fmt.Errorf("error parsing response: %v", err)
-		fmt.Println(err)
-		core.ExitWithError(err)
-	}
-
-	// Remove tags from each image for the list view
-	for i, img := range images {
-		if imgMap, ok := img.(map[string]interface{}); ok {
-			if spec, ok := imgMap["spec"].(map[string]interface{}); ok {
-				// Remove the tags field from spec
-				delete(spec, "tags")
-			}
-			images[i] = imgMap
+	query := imageQuery(opts)
+	if len(args) == 0 {
+		page, err := collectImagePages(ctx, client, "images", query, opts.all)
+		if err != nil {
+			return err
 		}
+		core.OutputPreservingOrder(*getImageResource(), page.Data, core.GetOutputFormat())
+		printImageCursor(cmd, page.Meta)
+		return nil
 	}
-
-	// Get the image resource for output formatting
-	resource := getImageResource()
-	core.Output(*resource, images, core.GetOutputFormat())
+	kind, name, tag, err := parseImageRef(args[0])
+	if err != nil {
+		return err
+	}
+	if opts.latest {
+		if tag != "" {
+			return fmt.Errorf("--latest cannot be combined with an explicit tag")
+		}
+		latest, err := latestImageTag(ctx, client, kind, name, opts.source)
+		if err != nil {
+			return err
+		}
+		cmd.Printf("%s/%s:%s\n", kind, name, latest)
+		return nil
+	}
+	if tag != "" {
+		if opts.query != "" || opts.cursor != "" {
+			return fmt.Errorf("an explicit tag cannot be combined with --q or --cursor")
+		}
+		query.Set("name", tag)
+	}
+	summary, err := fetchImageSummary(ctx, client, kind, name, opts.source)
+	if err != nil {
+		return err
+	}
+	page, err := collectImagePages(ctx, client, imagePath(kind, name)+"/tags", query, opts.all || tag != "")
+	if err != nil {
+		return err
+	}
+	if tag != "" && len(page.Data) == 0 {
+		return core.MarkExpectedError(fmt.Errorf("tag %q not found for image %s/%s", tag, kind, name), core.CLIErrorNotFound)
+	}
+	spec, ok := summary["spec"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("image summary is missing spec")
+	}
+	spec["tags"] = page.Data
+	format := core.GetOutputFormat()
+	if format == "table" || format == "" {
+		displayImageWithTags(cmd.OutOrStdout(), summary, kind, name)
+	} else {
+		core.Output(*getImageResource(), []any{summary}, format)
+	}
+	printImageCursor(cmd, page.Meta)
+	return nil
 }
 
-func getImage(resourceType, imageName, tag string) {
-	ctx := context.Background()
-	client := core.GetClient()
-
-	response, err := client.GetImage(ctx, resourceType, imageName)
-	if err != nil {
-		err = fmt.Errorf("error getting image %s/%s: %v", resourceType, imageName, err)
-		fmt.Println(err)
-		core.ExitWithError(err)
-	}
-	defer func() { _ = response.Body.Close() }()
-
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, response.Body); err != nil {
-		err = fmt.Errorf("error reading response: %v", err)
-		fmt.Println(err)
-		core.ExitWithError(err)
-	}
-
-	if response.StatusCode >= 400 {
-		err := fmt.Errorf("error getting image %s/%s: %s", resourceType, imageName, buf.String())
-		fmt.Println(err)
-		core.ExitWithError(err)
-	}
-
-	// Parse the response
-	var image map[string]interface{}
-	if err := json.Unmarshal(buf.Bytes(), &image); err != nil {
-		err = fmt.Errorf("error parsing response: %v", err)
-		fmt.Println(err)
-		core.ExitWithError(err)
-	}
-
-	// If a specific tag is requested, filter the tags
-	if tag != "" {
-		if spec, ok := image["spec"].(map[string]interface{}); ok {
-			if tags, ok := spec["tags"].([]interface{}); ok {
-				var filteredTags []interface{}
-				for _, t := range tags {
-					if tagMap, ok := t.(map[string]interface{}); ok {
-						if tagName, ok := tagMap["name"].(string); ok && tagName == tag {
-							filteredTags = append(filteredTags, t)
-						}
-					}
-				}
-				spec["tags"] = filteredTags
-
-				if len(filteredTags) == 0 {
-					err := fmt.Errorf("tag '%s' not found for image %s/%s", tag, resourceType, imageName)
-					fmt.Println(err)
-					core.ExitWithError(err)
-				}
-			}
-		}
-	}
-
-	// Check output format - if table, display tags in a table
-	outputFormat := core.GetOutputFormat()
-	if outputFormat == "table" || outputFormat == "" {
-		displayImageWithTags(image, resourceType, imageName)
-	} else {
-		// For other formats (json, yaml, pretty), use standard output
-		resource := getImageResource()
-		core.Output(*resource, []interface{}{image}, outputFormat)
+func printImageCursor(cmd *cobra.Command, meta core.PaginationMeta) {
+	if meta.HasMore {
+		cmd.PrintErrf("More results available. Continue with --cursor %q and the same filters.\n", meta.NextCursor)
 	}
 }
 
 // displayImageWithTags shows an image and its tags in a table format
-func displayImageWithTags(image map[string]interface{}, resourceType, imageName string) {
+func displayImageWithTags(out io.Writer, image map[string]interface{}, resourceType, imageName string) {
 	// Extract image metadata
 	workspace := "-"
 	lastDeployedAt := "-"
 	totalSize := "-"
+	tagCount := "-"
 
 	if metadata, ok := image["metadata"].(map[string]interface{}); ok {
 		if ws, ok := metadata["workspace"].(string); ok {
@@ -234,6 +167,9 @@ func displayImageWithTags(image map[string]interface{}, resourceType, imageName 
 	}
 
 	if spec, ok := image["spec"].(map[string]interface{}); ok {
+		if count, ok := spec["tagCount"]; ok && count != nil {
+			tagCount = fmt.Sprint(count)
+		}
 		if size, ok := spec["size"]; ok {
 			switch v := size.(type) {
 			case float64:
@@ -246,8 +182,8 @@ func displayImageWithTags(image map[string]interface{}, resourceType, imageName 
 		}
 	}
 
-	fmt.Printf("Image: %s/%s\n", resourceType, imageName)
-	fmt.Printf("Workspace: %s | Total Size: %s | Last Deployed: %s\n\n", workspace, totalSize, lastDeployedAt)
+	_, _ = fmt.Fprintf(out, "Image: %s/%s\n", resourceType, imageName)
+	_, _ = fmt.Fprintf(out, "Workspace: %s | Total Size: %s | Tags: %s | Last Deployed: %s\n\n", workspace, totalSize, tagCount, lastDeployedAt)
 
 	// Extract tags from the image
 	var tags []interface{}
@@ -258,7 +194,7 @@ func displayImageWithTags(image map[string]interface{}, resourceType, imageName 
 	}
 
 	if len(tags) == 0 {
-		fmt.Println("No tags found for this image.")
+		_, _ = fmt.Fprintln(out, "No tags found for this image.")
 		return
 	}
 
@@ -319,19 +255,19 @@ func displayImageWithTags(image map[string]interface{}, resourceType, imageName 
 	}
 
 	// Create dynamic table format
-	fmt.Println("Tags:")
+	_, _ = fmt.Fprintln(out, "Tags:")
 	separatorFormat := fmt.Sprintf("+-%s-+------------+------------+", strings.Repeat("-", nameWidth))
 	headerFormat := fmt.Sprintf("| %-*s | SIZE       | CREATED_AT |", nameWidth, "NAME")
 	rowFormat := fmt.Sprintf("| %%-%ds | %%-10s | %%-10s |", nameWidth)
 
-	fmt.Println(separatorFormat)
-	fmt.Println(headerFormat)
-	fmt.Println(separatorFormat)
+	_, _ = fmt.Fprintln(out, separatorFormat)
+	_, _ = fmt.Fprintln(out, headerFormat)
+	_, _ = fmt.Fprintln(out, separatorFormat)
 
 	for _, row := range rows {
-		fmt.Printf(rowFormat+"\n", row.fullName, row.size, row.createdAt)
+		_, _ = fmt.Fprintf(out, rowFormat+"\n", row.fullName, row.size, row.createdAt)
 	}
-	fmt.Println(separatorFormat)
+	_, _ = fmt.Fprintln(out, separatorFormat)
 }
 
 // formatBytes formats bytes to human-readable format
@@ -359,9 +295,10 @@ func formatBytes(bytes int64) string {
 
 func DeleteImagesCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:     "image resourceType/imageName[:tag] [resourceType/imageName[:tag]...]",
-		Aliases: []string{"images", "img"},
-		Short:   "Delete images or image tags",
+		Use:               "image [resourceType/]imageName[:tag] ...",
+		Aliases:           []string{"images", "img"},
+		Short:             "Delete images or image tags",
+		ValidArgsFunction: GetImageValidArgsFunction(),
 		Long: `Delete container images or specific tags.
 
 Usage patterns:
@@ -369,7 +306,7 @@ Usage patterns:
   bl delete image agent/my-image:v1.0     Delete only the specified tag
 
 The image reference format is: resourceType/imageName[:tag]
-- resourceType: The type of resource (e.g., agent, function, job)
+- resourceType: Type of resource (e.g., agent, function, job)
 - imageName: The name of the image
 - tag: Optional tag to delete only that specific version
 
@@ -384,28 +321,42 @@ WARNING: Deleting an image without specifying a tag will remove ALL tags.`,
   bl delete image agent/img1:v1 agent/img2:v2`,
 		Run: func(cmd *cobra.Command, args []string) {
 			if len(args) == 0 {
-				err := fmt.Errorf("no image reference provided\nUsage: bl delete image resourceType/imageName[:tag]")
+				err := core.MarkExpectedError(
+					fmt.Errorf("no image reference provided\nUsage: bl delete image resourceType/imageName[:tag]"),
+					core.CLIErrorUsage,
+				)
 				fmt.Println(err)
 				core.ExitWithError(err)
 			}
 
 			hasFailures := false
+			allFailuresExpected := true
 			for _, arg := range args {
 				// Parse the image reference
 				resourceType, imageName, tag, err := parseImageRef(arg)
 				if err != nil {
 					fmt.Printf("Error: %v\n", err)
 					hasFailures = true
+					if !core.IsExpectedCLIError(err) {
+						allFailuresExpected = false
+					}
 					continue
 				}
 
 				if err := deleteImage(resourceType, imageName, tag); err != nil {
 					hasFailures = true
+					if !core.IsExpectedCLIError(err) {
+						allFailuresExpected = false
+					}
 				}
 			}
 
 			if hasFailures {
-				core.ExitWithError(fmt.Errorf("one or more image deletions failed"))
+				err := fmt.Errorf("one or more image deletions failed")
+				if allFailuresExpected {
+					err = core.MarkExpectedError(err, core.CLIErrorOperational)
+				}
+				core.ExitWithError(err)
 			}
 		},
 	}
@@ -416,36 +367,23 @@ func deleteImage(resourceType, imageName, tag string) error {
 	ctx := context.Background()
 	client := core.GetClient()
 
-	var response *http.Response
-	var err error
 	var identifier string
+	var err error
 
+	// For tag deletion, include the tag in the image name
+	imageRef := imageName
 	if tag != "" {
-		// Delete specific tag
+		imageRef = imageName + ":" + tag
 		identifier = fmt.Sprintf("%s/%s:%s", resourceType, imageName, tag)
-		// fmt.Printf("[DEBUG] Calling DeleteImageTag(ctx, '%s', '%s', '%s')\n", resourceType, imageName, tag)
-		response, err = client.DeleteImageTag(ctx, resourceType, imageName, tag)
 	} else {
-		// Delete entire image (all tags)
 		identifier = fmt.Sprintf("%s/%s", resourceType, imageName)
-		response, err = client.DeleteImage(ctx, resourceType, imageName)
 	}
+
+	_, err = client.Images.Delete(ctx, imageRef, blaxel.ImageDeleteParams{ResourceType: resourceType})
 
 	if err != nil {
 		fmt.Printf("Error deleting image %s: %v\n", identifier, err)
 		return err
-	}
-	defer func() { _ = response.Body.Close() }()
-
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, response.Body); err != nil {
-		fmt.Printf("Error reading response: %v\n", err)
-		return err
-	}
-
-	if response.StatusCode >= 400 {
-		fmt.Printf("Error deleting image %s: %s\n", identifier, buf.String())
-		return fmt.Errorf("delete failed with status %d", response.StatusCode)
 	}
 
 	if tag != "" {
@@ -454,6 +392,128 @@ func deleteImage(resourceType, imageName, tag string) error {
 		fmt.Printf("Image %s deleted (all tags)\n", identifier)
 	}
 	return nil
+}
+
+// ShareImagesCmd returns the cobra command for sharing images across workspaces
+func ShareImagesCmd() *cobra.Command {
+	var workspace string
+	cmd := &cobra.Command{
+		Use:     "image resourceType/imageName",
+		Aliases: []string{"images", "img"},
+		Short:   "Share an image with another workspace",
+		Long: `Share a container image with another workspace in your account.
+Only the metadata is copied — the image data stays in the source workspace.
+
+The image reference format is: resourceType/imageName
+- resourceType: Type of resource (e.g., agent, function, job, sandbox)
+- imageName: The name of the image`,
+		Example: `  # Share an image with another workspace
+  bl share image agent/my-agent --workspace other-workspace`,
+		Args: cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			if workspace == "" {
+				err := core.MarkExpectedError(
+					fmt.Errorf("--workspace flag is required"),
+					core.CLIErrorValidation,
+				)
+				fmt.Println(err)
+				core.ExitWithError(err)
+			}
+
+			resourceType, imageName, tag, err := parseImageRef(args[0])
+			if err != nil {
+				fmt.Printf("Error: %v\n", err)
+				core.ExitWithError(err)
+			}
+
+			if tag != "" {
+				err := core.MarkExpectedError(
+					fmt.Errorf("sharing a specific tag is not supported, remove ':%s' from the reference", tag),
+					core.CLIErrorValidation,
+				)
+				fmt.Println(err)
+				core.ExitWithError(err)
+			}
+
+			ctx := context.Background()
+			client := core.GetClient()
+
+			body := map[string]string{"targetWorkspace": workspace}
+			path := fmt.Sprintf("images/%s/%s/share", resourceType, imageName)
+			err = client.Post(ctx, path, body, nil)
+			if err != nil {
+				err = fmt.Errorf("error sharing image %s/%s: %w", resourceType, imageName, err)
+				fmt.Println(err)
+				core.ExitWithError(err)
+			}
+
+			fmt.Printf("Image %s/%s shared with workspace %s\n", resourceType, imageName, workspace)
+		},
+	}
+	cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Target workspace to share with (required)")
+	_ = cmd.MarkFlagRequired("workspace")
+	return cmd
+}
+
+// UnshareImagesCmd returns the cobra command for unsharing images from workspaces
+func UnshareImagesCmd() *cobra.Command {
+	var workspace string
+	cmd := &cobra.Command{
+		Use:     "image resourceType/imageName",
+		Aliases: []string{"images", "img"},
+		Short:   "Unshare an image from another workspace",
+		Long: `Remove a shared image from another workspace.
+This removes the metadata copy from the target workspace.
+The original image in the source workspace is not affected.
+
+The image reference format is: resourceType/imageName
+- resourceType: Type of resource (e.g., agent, function, job, sandbox)
+- imageName: The name of the image`,
+		Example: `  # Unshare an image from another workspace
+  bl unshare image agent/my-agent --workspace other-workspace`,
+		Args: cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			if workspace == "" {
+				err := core.MarkExpectedError(
+					fmt.Errorf("--workspace flag is required"),
+					core.CLIErrorValidation,
+				)
+				fmt.Println(err)
+				core.ExitWithError(err)
+			}
+
+			resourceType, imageName, tag, err := parseImageRef(args[0])
+			if err != nil {
+				fmt.Printf("Error: %v\n", err)
+				core.ExitWithError(err)
+			}
+
+			if tag != "" {
+				err := core.MarkExpectedError(
+					fmt.Errorf("unsharing a specific tag is not supported, remove ':%s' from the reference", tag),
+					core.CLIErrorValidation,
+				)
+				fmt.Println(err)
+				core.ExitWithError(err)
+			}
+
+			ctx := context.Background()
+			client := core.GetClient()
+
+			path := fmt.Sprintf("images/%s/%s/share/%s", resourceType, imageName, workspace)
+			err = client.Delete(ctx, path, nil, nil)
+			if err != nil {
+				err = fmt.Errorf("error unsharing image %s/%s: %w", resourceType, imageName, err)
+				fmt.Println(err)
+				core.ExitWithError(err)
+			}
+
+			fmt.Printf("Image %s/%s unshared from workspace %s\n", resourceType, imageName, workspace)
+		},
+	}
+	cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Target workspace to unshare from (required)")
+	_ = cmd.MarkFlagRequired("workspace")
+	return cmd
 }
 
 // getImageResource returns the Image resource definition

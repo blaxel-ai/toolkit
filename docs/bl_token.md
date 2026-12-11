@@ -22,14 +22,17 @@ The token is retrieved from your stored credentials and will be automatically
 refreshed if it's expired or about to expire.
 
 Examples:
-  # Get token for current workspace
-  bl token
 
-  # Get token for specific workspace
-  bl token my-workspace
+```bash
+# Get token for current workspace
+bl token
 
-  # Use in scripts (get just the token value)
-  export TOKEN=$(bl token)
+# Get token for specific workspace
+bl token my-workspace
+
+# Use in scripts (get just the token value)
+export TOKEN=$(bl token)
+```
 
 ```
 bl token [workspace] [flags]
@@ -53,5 +56,5 @@ bl token [workspace] [flags]
 
 ### SEE ALSO
 
-* [bl](bl.md)	 - Blaxel CLI is a command line tool to interact with Blaxel APIs.
+* [bl](bl.md)	 - Blaxel CLI - manage and deploy AI agents, sandboxes, and resources
 

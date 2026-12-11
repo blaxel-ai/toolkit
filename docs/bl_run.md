@@ -4,7 +4,7 @@ slug: bl_run
 ---
 ## bl run
 
-Run a resource on blaxel
+Execute a resource (agent, model, job, function, sandbox)
 
 ### Synopsis
 
@@ -24,13 +24,21 @@ Different resource types behave differently when run:
 - function/mcp: Invoke an MCP server function
                 Calls a specific tool or method
 
+- sandbox (sbx): Execute a command in a sandbox VM
+                 Runs shell commands via the sandbox process API
+
 Local vs Remote:
 - Remote (default): Runs against deployed resources in your workspace
 - Local (--local): Runs against locally served resources (requires 'bl serve')
 
 Input Formats:
-- Inline JSON with --data '{"key": "value"}'
+- Inline JSON with --data json-object
 - From file with --file path/to/input.json
+
+Streaming:
+When agents respond via SSE (Server-Sent Events), the CLI automatically detects
+and parses the stream. Use --stream to explicitly request streaming mode and
+print chunks in real-time as they arrive.
 
 Advanced Usage:
 Use --path, --method, and --params for custom HTTP requests to your resources.
@@ -49,11 +57,20 @@ bl run resource-type resource-name [flags]
   # Run agent with file input
   bl run agent my-agent --file request.json
 
+  # Run agent with real-time streaming output
+  bl run agent my-agent --data '{"inputs": "hello"}' --stream
+
+  # Run agent with timeout
+  bl run agent my-agent --data '{"inputs": "hello"}' --timeout 120
+
   # Run job with batch file
   bl run job my-job --file batches/process-users.json
 
   # Run job locally for testing (requires 'bl serve' in another terminal)
   bl run job my-job --local --file batch.json
+
+  # Run job locally with 4 concurrent workers
+  bl run job my-job --local --file batch.json --concurrent 4
 
   # Run model with custom endpoint
   bl run model my-model --path /v1/chat/completions --data '{"messages": [...]}'
@@ -66,11 +83,39 @@ bl run resource-type resource-name [flags]
 
   # Debug mode (see full request/response details)
   bl run agent my-agent --data '{}' --debug
+
+  # Get JSON output for machine parsing
+  bl run agent my-agent --data '{"inputs": "hello"}' -o json
+
+  # List a directory in a sandbox via the filesystem API (double slash => absolute path, bypassing the sandbox workdir)
+  bl run sandbox my-sandbox --method GET --path /filesystem//tmp
+
+  # Read a file from a sandbox via the filesystem API
+  bl run sandbox my-sandbox --method GET --path /filesystem//app/main.py
+
+  # Execute a command in a sandbox
+  bl run sandbox my-sandbox --path /process --data '{"command": "echo hello"}'
+
+  # Execute a command and wait for it to complete (returns stdout/stderr in response)
+  bl run sandbox my-sandbox --path /process --data '{"command": "ls -al /app", "waitForCompletion": true}'
+
+  # Execute a command with a working directory and a process name
+  bl run sandbox my-sandbox --path /process --data '{"command": "npm install", "name": "install-deps", "workingDir": "/app"}'
+
+  # For complex commands (nested quotes, backslashes, multiline), save the JSON in a file with your editor then pass it via --file (no shell-escaping)
+  bl run sandbox my-sandbox --path /process --file ./process-payload.json
+
+  # Execute a long-running command with keep-alive (prevents sandbox auto-standby)
+  bl run sandbox my-sandbox --path /process --data '{"command": "npm run dev -- --port 3000", "name": "dev-server", "keepAlive": true}'
+
+  # You can also use the 'sbx' shorthand
+  bl run sbx my-sandbox --path /process --data '{"command": "python script.py", "waitForCompletion": true}'
 ```
 
 ### Options
 
 ```
+  -c, --concurrent int       Number of concurrent workers for local job execution (default 1)
   -d, --data string          JSON body data for the inference request
       --debug                Debug mode
       --directory string     Directory to run the command from
@@ -82,7 +127,10 @@ bl run resource-type resource-name [flags]
       --method string        HTTP method for the inference request (default "POST")
       --params strings       Query params sent to the inference request
       --path string          path for the inference request
-  -s, --secrets strings      Secrets to deploy
+  -p, --port int             Port to connect to when using --local (default 1338)
+  -s, --secrets strings      Secrets to pass to the execution
+      --stream               Stream SSE responses in real-time
+      --timeout int          Request timeout in seconds (default: no timeout)
       --upload-file string   This transfers the specified local file to the remote URL
 ```
 
@@ -98,5 +146,5 @@ bl run resource-type resource-name [flags]
 
 ### SEE ALSO
 
-* [bl](bl.md)	 - Blaxel CLI is a command line tool to interact with Blaxel APIs.
+* [bl](bl.md)	 - Blaxel CLI - manage and deploy AI agents, sandboxes, and resources
 

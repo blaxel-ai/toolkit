@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
@@ -42,15 +44,15 @@ func handleSecret(filePath string, content string) (string, error) {
 		nameMatch := nameRegex.FindStringSubmatch(content)
 		if len(nameMatch) > 1 {
 			name := strings.TrimSpace(nameMatch[1])
-			response, err := client.GetIntegrationConnectionWithResponse(context.Background(), name)
-			if err == nil && response.StatusCode() == 200 {
+			_, err := client.Integrations.Connections.Get(context.Background(), name)
+			if err == nil {
 				return content, nil
 			}
 		}
 	}
 
-	fileName := strings.Split(filePath, "/")[len(strings.Split(filePath, "/"))-1]
-	re := regexp.MustCompile(`\$secrets.([A-Za-z0-9_]+)|\${\s?secrets.([A-Za-z0-9_]+)\s?}`)
+	fileName := filepath.Base(filePath)
+	re := regexp.MustCompile(`\$secrets\.([A-Za-z0-9_]+)(?::([^\s}]*))?|\${\s?secrets\.([A-Za-z0-9_]+)(?::([^}]*))?\s?}`)
 	matches := re.FindAllStringSubmatch(content, -1)
 	if len(matches) == 0 {
 		return content, nil
@@ -62,14 +64,18 @@ func handleSecret(filePath string, content string) (string, error) {
 		var value string
 		fullMatch := match[0]
 		secretName := match[1]
+		defaultValue := strings.TrimSpace(match[2])
 		if secretName == "" {
-			secretName = match[2]
+			secretName = match[3]
+			defaultValue = strings.TrimSpace(match[4])
 		}
 		values[fullMatch] = &value
 		if envValue, exists := os.LookupEnv(secretName); exists {
 			value = envValue
 		} else if secretValue := LookupSecret(secretName); secretValue != "" {
 			value = secretValue
+		} else if defaultValue != "" {
+			value = defaultValue
 		} else {
 			title := fmt.Sprintf("name: %s", secretName)
 			if i == 0 {
@@ -88,7 +94,7 @@ func handleSecret(filePath string, content string) (string, error) {
 		formTemplates.WithTheme(GetHuhTheme())
 		err := formTemplates.Run()
 		if err != nil {
-			return content, fmt.Errorf("error handling secret: %v", err)
+			return content, fmt.Errorf("error handling secret: %w", err)
 		}
 	}
 	for key, value := range values {
@@ -106,11 +112,11 @@ func getResultsWrapper(action string, filePath string, recursive bool, n int) ([
 	} else {
 		fileInfo, err := os.Stat(filePath)
 		if err != nil {
-			return nil, fmt.Errorf("error getting file info: %v", err)
+			return nil, fmt.Errorf("error getting file info: %w", err)
 		}
 		// If the path is a directory, read all files in the directory
 		if fileInfo.IsDir() {
-			if n > 0 && !recursive && strings.Contains(filePath, "/") {
+			if n > 0 && !recursive && strings.Contains(filePath, string(filepath.Separator)) {
 				return nil, nil
 			}
 			return handleDirectory(action, filePath, recursive, n)
@@ -121,7 +127,7 @@ func getResultsWrapper(action string, filePath string, recursive bool, n int) ([
 		}
 		file, err := os.Open(filePath)
 		if err != nil {
-			return nil, fmt.Errorf("error opening file: %v", err)
+			return nil, fmt.Errorf("error opening file: %w", err)
 		}
 		defer func() { _ = file.Close() }()
 		reader = file
@@ -129,30 +135,34 @@ func getResultsWrapper(action string, filePath string, recursive bool, n int) ([
 	// Read the entire content as a string first
 	content, err := io.ReadAll(reader)
 	if err != nil {
-		return nil, fmt.Errorf("error reading content: %v", err)
+		return nil, fmt.Errorf("error reading content: %w", err)
 	}
 
 	contentStr := string(content)
 	if action == "apply" {
 		// Replace env variables in the content
-		re := regexp.MustCompile(`\$([A-Za-z0-9_]+)|\${([A-Za-z0-9_]+)}`)
+		re := regexp.MustCompile(`\$([A-Za-z0-9_]+)|\${([A-Za-z0-9_]+)(?::([^}]*))?}`)
 		contentStr = re.ReplaceAllStringFunc(contentStr, func(match string) string {
-			// Remove $, ${, and } to get the env var name
-			varName := match
-			varName = strings.TrimPrefix(varName, "$")
-			varName = strings.TrimPrefix(varName, "{")
-			varName = strings.TrimSuffix(varName, "}")
+			submatches := re.FindStringSubmatch(match)
+			varName := submatches[1]
+			defaultValue := ""
+			if varName == "" {
+				varName = submatches[2]
+				defaultValue = submatches[3]
+			}
 
 			if value, exists := os.LookupEnv(varName); exists {
 				return value
 			} else if secretValue := LookupSecret(varName); secretValue != "" {
 				return secretValue
+			} else if defaultValue != "" {
+				return defaultValue
 			}
 			return match // Keep original if env var not found
 		})
 		contentStr, err = handleSecret(filePath, contentStr)
 		if err != nil {
-			return nil, fmt.Errorf("error handling secret: %v", err)
+			return nil, fmt.Errorf("error handling secret: %w", err)
 		}
 	}
 	// Lire et parser les documents YAML
@@ -164,7 +174,10 @@ func getResultsWrapper(action string, filePath string, recursive bool, n int) ([
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("error decoding YAML: %v", err)
+			return nil, MarkExpectedError(
+				fmt.Errorf("error decoding YAML: %w", err),
+				CLIErrorValidation,
+			)
 		}
 		results = append(results, result)
 	}
@@ -175,7 +188,7 @@ func handleDirectory(action string, filePath string, recursive bool, n int) ([]R
 	var results []Result
 	files, err := os.ReadDir(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("error reading directory %s: %v", filePath, err)
+		return nil, fmt.Errorf("error reading directory %s: %w", filePath, err)
 	}
 
 	for _, file := range files {
@@ -236,6 +249,14 @@ func HasPythonEntryFile(directory string) bool {
 
 // HasGoEntryFile checks if common Go entry files exist in the given directory
 func HasGoEntryFile(directory string) bool {
+	entryFile, err := FindGoEntryFile(directory)
+	return err == nil && entryFile != ""
+}
+
+var safeGoCmdEntrypointPattern = regexp.MustCompile(`^cmd/[A-Za-z0-9_.-]+/main\.go$`)
+
+// FindGoEntryFile finds a single automatic Go entrypoint in the given directory.
+func FindGoEntryFile(directory string) (string, error) {
 	files := []string{
 		"main.go",
 		"src/main.go",
@@ -243,10 +264,39 @@ func HasGoEntryFile(directory string) bool {
 	}
 	for _, f := range files {
 		if _, err := os.Stat(filepath.Join(directory, f)); err == nil {
-			return true
+			return f, nil
 		}
 	}
-	return false
+
+	matches, err := filepath.Glob(filepath.Join(directory, "cmd", "*", "main.go"))
+	if err != nil {
+		return "", fmt.Errorf("error finding Go entrypoint: %w", err)
+	}
+	candidates := make([]string, 0, len(matches))
+	for _, match := range matches {
+		rel, err := filepath.Rel(directory, match)
+		if err != nil {
+			return "", fmt.Errorf("error finding Go entrypoint: %w", err)
+		}
+		rel = filepath.ToSlash(rel)
+		if !safeGoCmdEntrypointPattern.MatchString(rel) {
+			return "", MarkExpectedError(
+				fmt.Errorf("unsupported Go entrypoint path %q; automatic cmd/*/main.go detection only supports command directory names with letters, numbers, dots, underscores, and hyphens; configure [entrypoint] prod = \"go run ./cmd/<name>\" in blaxel.toml", rel),
+				CLIErrorValidation,
+			)
+		}
+		candidates = append(candidates, rel)
+	}
+	if len(candidates) == 0 {
+		return "", nil
+	}
+	if len(candidates) > 1 {
+		return "", MarkExpectedError(
+			fmt.Errorf("multiple Go entrypoints found under cmd/*/main.go (%s); configure [entrypoint] prod = \"go run ./cmd/<name>\" in blaxel.toml", strings.Join(candidates, ", ")),
+			CLIErrorValidation,
+		)
+	}
+	return candidates[0], nil
 }
 
 // HasTypeScriptEntryFile checks if common TypeScript/JavaScript entry files exist in the given directory
@@ -349,22 +399,30 @@ func GetHuhTheme() *huh.Theme {
 	return t
 }
 
-// PrintError prints a formatted error message with colors
+// PrintError prints a formatted error message with colors.
+// When the error looks like an authentication failure (401/403), it also
+// prints a hint showing where the credentials came from so the user can
+// quickly spot stale or mismatched credentials.
 func PrintError(operation string, err error) {
 	// Print error header with red color and bold
-	Print(fmt.Sprintf("%s %s\n",
+	PrintDiagnostic(fmt.Sprintf("%s %s\n",
 		color.New(color.FgRed, color.Bold).Sprint("✗"),
 		color.New(color.FgRed, color.Bold).Sprintf("%s failed", operation)))
 
 	// Print reason with lighter red color
-	Print(fmt.Sprintf("%s %s\n",
+	PrintDiagnostic(fmt.Sprintf("%s %s\n",
 		color.New(color.FgRed).Sprint("Reason:"),
 		color.New(color.FgWhite).Sprint(err.Error())))
+
+	// On auth errors, show where the credentials came from.
+	if IsAuthError(err) {
+		PrintAuthSourceHint()
+	}
 }
 
 // PrintWarning prints a formatted warning message with colors
 func PrintWarning(message string) {
-	Print(fmt.Sprintf("%s %s\n",
+	PrintDiagnostic(fmt.Sprintf("%s %s\n",
 		color.New(color.FgYellow, color.Bold).Sprint("⚠"),
 		color.New(color.FgYellow).Sprint(message)))
 }
@@ -382,11 +440,31 @@ func PrintInfo(message string) {
 		color.New(color.FgBlue).Sprint(message)))
 }
 
+// PrintInfoWithCommand prints an info message followed by a command in white
+func PrintInfoWithCommand(message string, command string) {
+	Print(fmt.Sprintf("%s %s %s\n",
+		color.New(color.FgBlue, color.Bold).Sprint("ℹ"),
+		color.New(color.FgBlue).Sprint(message),
+		color.New(color.FgWhite, color.Bold).Sprint(command)))
+}
+
+func PrintDiagnostic(message string) {
+	message = strings.TrimSuffix(message, "\n")
+	fmt.Fprintln(os.Stderr, message)
+}
+
 func Print(message string) {
 	if IsInteractiveMode() {
 		return
 	}
 	message = strings.TrimSuffix(message, "\n")
+	// When structured output is requested, route decorative messages to stderr
+	// so stdout contains only the structured data
+	outputFmt := GetOutputFormat()
+	if outputFmt == "json" || outputFmt == "yaml" {
+		fmt.Fprintln(os.Stderr, message)
+		return
+	}
 	fmt.Println(message)
 }
 
@@ -438,11 +516,6 @@ func GetResults(action string, filePath string, recursive bool) ([]Result, error
 	return getResults(action, filePath, recursive)
 }
 
-// GetResources returns the resources slice
-func GetResources() []*Resource {
-	return resources
-}
-
 func IsVolumeTemplate(resourceType string) bool {
 	if resourceType == "volumetemplate" {
 		return true
@@ -454,4 +527,335 @@ func IsVolumeTemplate(resourceType string) bool {
 		return true
 	}
 	return false
+}
+
+// GetDeployDocURL returns the documentation URL for deploying a specific resource type
+func GetDeployDocURL(resourceType string) string {
+	switch resourceType {
+	case "agent":
+		return "https://docs.blaxel.ai/Agents/Deploy-an-agent"
+	case "function":
+		return "https://docs.blaxel.ai/Functions/Deploy-a-function"
+	case "job":
+		return "https://docs.blaxel.ai/Jobs/Deploy-a-job"
+	default:
+		return "https://docs.blaxel.ai/Agents/Deploy-an-agent"
+	}
+}
+
+// CheckServerEnvUsage scans project files to check if the code uses HOST/PORT
+// or BL_SERVER_HOST/BL_SERVER_PORT environment variables.
+// Returns true if any of these patterns are found in the code.
+func CheckServerEnvUsage(folder string, language string) bool {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+
+	projectDir := filepath.Join(cwd, folder)
+
+	// Define file extensions based on language
+	var extensions []string
+	switch language {
+	case "python":
+		extensions = []string{".py"}
+	case "typescript":
+		extensions = []string{".mjs", ".mts", ".ts", ".js", ".tsx", ".jsx"}
+	case "go":
+		extensions = []string{".go"}
+	default:
+		// If language is unknown, check all common extensions
+		extensions = []string{
+			".py",                                        // Python
+			".ts", ".js", ".tsx", ".jsx", ".mjs", ".mts", // TypeScript/JavaScript
+			".go",      // Go
+			".rs",      // Rust
+			".c", ".h", // C
+			".cpp", ".cc", ".cxx", ".hpp", // C++
+			".cs",         // C#
+			".java",       // Java
+			".kt", ".kts", // Kotlin
+			".rb",         // Ruby
+			".php",        // PHP
+			".swift",      // Swift
+			".scala",      // Scala
+			".ex", ".exs", // Elixir
+			".sh", ".bash", ".zsh", // Shell
+		}
+	}
+
+	// Patterns to search for (both current and deprecated env vars)
+	patterns := []string{
+		"HOST",
+		"PORT",
+		"BL_SERVER_HOST",
+		"BL_SERVER_PORT",
+	}
+
+	found := false
+	_ = filepath.WalkDir(projectDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+
+		// Skip directories
+		if d.IsDir() {
+			// Skip common non-source directories
+			name := d.Name()
+			if name == ".git" || name == "node_modules" || name == ".venv" || name == "venv" ||
+				name == "__pycache__" || name == "dist" || name == "build" || name == ".next" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		// Check if file has a matching extension or is a Dockerfile
+		fileName := d.Name()
+		isDockerfile := fileName == "Dockerfile" || strings.HasPrefix(fileName, "Dockerfile.")
+		if !isDockerfile {
+			ext := filepath.Ext(path)
+			hasMatchingExt := false
+			for _, e := range extensions {
+				if ext == e {
+					hasMatchingExt = true
+					break
+				}
+			}
+			if !hasMatchingExt {
+				return nil
+			}
+		}
+
+		// Read file content
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+
+		contentStr := string(content)
+
+		// Check for patterns
+		for _, pattern := range patterns {
+			if strings.Contains(contentStr, pattern) {
+				found = true
+				return filepath.SkipAll // Stop walking once we find a match
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+// MaxDurationSeconds is the maximum allowed duration in seconds (1 year).
+// This prevents integer overflow attacks with absurdly large timeout values.
+const MaxDurationSeconds = 365 * 24 * 60 * 60 // 31,536,000 seconds
+
+// ParseDurationToSeconds parses a human-readable duration string and returns the number of seconds.
+// Supported formats: "30s", "5m", "1h", "2d", "1w" (seconds, minutes, hours, days, weeks)
+// Also accepts plain integers (interpreted as seconds).
+// Returns the value in seconds and any error encountered.
+// Maximum allowed duration is 1 year (31,536,000 seconds) to prevent overflow.
+func ParseDurationToSeconds(duration string) (int, error) {
+	duration = strings.TrimSpace(duration)
+	if duration == "" {
+		return 0, MarkExpectedError(
+			fmt.Errorf("empty duration string"),
+			CLIErrorValidation,
+		)
+	}
+
+	// Try parsing as plain integer first
+	if seconds, err := strconv.Atoi(duration); err == nil {
+		if seconds < 0 {
+			return 0, MarkExpectedError(
+				fmt.Errorf("negative duration not allowed: %d", seconds),
+				CLIErrorValidation,
+			)
+		}
+		if seconds > MaxDurationSeconds {
+			return 0, MarkExpectedError(
+				fmt.Errorf("duration exceeds maximum allowed (%d seconds / ~1 year): %d", MaxDurationSeconds, seconds),
+				CLIErrorValidation,
+			)
+		}
+		return seconds, nil
+	}
+
+	// Parse duration with suffix
+	re := regexp.MustCompile(`^(\d+)([smhdw])$`)
+	matches := re.FindStringSubmatch(strings.ToLower(duration))
+	if len(matches) != 3 {
+		return 0, MarkExpectedError(
+			fmt.Errorf("invalid duration format: %s (expected formats: 30s, 5m, 1h, 2d, 1w)", duration),
+			CLIErrorValidation,
+		)
+	}
+
+	value, err := strconv.Atoi(matches[1])
+	if err != nil {
+		return 0, MarkExpectedError(
+			fmt.Errorf("invalid numeric value in duration: %s", duration),
+			CLIErrorValidation,
+		)
+	}
+
+	if value < 0 {
+		return 0, MarkExpectedError(
+			fmt.Errorf("negative duration not allowed: %s", duration),
+			CLIErrorValidation,
+		)
+	}
+
+	// Define multipliers and max safe values for each unit to prevent overflow
+	// Max safe value = MaxDurationSeconds / multiplier
+	type unitConfig struct {
+		multiplier int
+		maxValue   int
+	}
+
+	units := map[string]unitConfig{
+		"s": {1, MaxDurationSeconds},                         // max: 31,536,000 seconds
+		"m": {60, MaxDurationSeconds / 60},                   // max: 525,600 minutes
+		"h": {60 * 60, MaxDurationSeconds / 3600},            // max: 8,760 hours
+		"d": {60 * 60 * 24, MaxDurationSeconds / 86400},      // max: 365 days
+		"w": {60 * 60 * 24 * 7, MaxDurationSeconds / 604800}, // max: 52 weeks
+	}
+
+	unit := matches[2]
+	config, ok := units[unit]
+	if !ok {
+		return 0, MarkExpectedError(
+			fmt.Errorf("unknown duration unit: %s", unit),
+			CLIErrorValidation,
+		)
+	}
+
+	// Check bounds before multiplication to prevent overflow
+	if value > config.maxValue {
+		return 0, MarkExpectedError(
+			fmt.Errorf("duration exceeds maximum allowed (~1 year): %s (max: %d%s)", duration, config.maxValue, unit),
+			CLIErrorValidation,
+		)
+	}
+
+	return value * config.multiplier, nil
+}
+
+// ParseDuration parses a human-readable duration string and returns a time.Duration.
+// Supported formats: "30s", "5m", "1h", "2d", "1w" (seconds, minutes, hours, days, weeks)
+// Also accepts plain integers (interpreted as seconds).
+// Maximum allowed duration is 1 year to prevent overflow.
+func ParseDuration(duration string) (time.Duration, error) {
+	seconds, err := ParseDurationToSeconds(duration)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+// ConvertRuntimeTimeouts converts human-readable timeout values in a runtime config to seconds.
+// This modifies the runtime map in place, converting string timeout values to integers.
+func ConvertRuntimeTimeouts(runtime map[string]interface{}) error {
+	if runtime == nil {
+		return nil
+	}
+
+	// Convert timeout field if it's a string
+	if err := convertTimeoutField(runtime, "timeout"); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// ConvertTriggersTimeouts converts human-readable timeout values in triggers config to seconds.
+// This modifies the triggers slice in place, converting string timeout values to integers.
+func ConvertTriggersTimeouts(triggers *[]map[string]interface{}) error {
+	if triggers == nil {
+		return nil
+	}
+
+	for i, trigger := range *triggers {
+		if err := convertTimeoutField(trigger, "timeout"); err != nil {
+			return fmt.Errorf("trigger[%d]: %w", i, err)
+		}
+
+		// Also check nested configuration if present
+		if config, ok := trigger["configuration"].(map[string]interface{}); ok {
+			if err := convertTimeoutField(config, "timeout"); err != nil {
+				return fmt.Errorf("trigger[%d].configuration: %w", i, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// convertTimeoutField converts a timeout field from string to seconds in a map.
+func convertTimeoutField(m map[string]interface{}, field string) error {
+	if m == nil {
+		return nil
+	}
+
+	if timeout, ok := m[field]; ok {
+		switch v := timeout.(type) {
+		case string:
+			seconds, err := ParseDurationToSeconds(v)
+			if err != nil {
+				return fmt.Errorf("invalid %s value: %w", field, err)
+			}
+			m[field] = seconds
+		case int, int64, float64:
+			// Already a number, leave as is
+		}
+	}
+
+	return nil
+}
+
+// BuildServerEnvWarning returns a formatted warning message with language-specific
+// sample code for using HOST and PORT environment variables.
+func BuildServerEnvWarning(language string, resourceType string) string {
+	codeColor := color.New(color.FgCyan)
+
+	var warningMsg strings.Builder
+	warningMsg.WriteString("⚠️  Server Configuration Warning\n")
+	warningMsg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
+
+	fmt.Fprintf(&warningMsg, "Your code does not appear to use the %s and %s environment variables.\n",
+		codeColor.Sprint("HOST"), codeColor.Sprint("PORT"))
+	warningMsg.WriteString("Blaxel injects these variables at runtime to configure your server.\n\n")
+
+	warningMsg.WriteString("Sample code to read these variables:\n\n")
+
+	switch language {
+	case "python":
+		warningMsg.WriteString(codeColor.Sprint("import os\n\n"))
+		warningMsg.WriteString(codeColor.Sprint("host = os.environ.get(\"HOST\", \"0.0.0.0\")\n"))
+		warningMsg.WriteString(codeColor.Sprint("port = int(os.environ.get(\"PORT\", \"80\"))\n"))
+	case "typescript":
+		warningMsg.WriteString(codeColor.Sprint("const host = process.env.HOST || \"0.0.0.0\";\n"))
+		warningMsg.WriteString(codeColor.Sprint("const port = parseInt(process.env.PORT || \"80\", 10);\n"))
+	case "go":
+		warningMsg.WriteString(codeColor.Sprint("import \"os\"\n\n"))
+		warningMsg.WriteString(codeColor.Sprint("host := os.Getenv(\"HOST\")\n"))
+		warningMsg.WriteString(codeColor.Sprint("if host == \"\" {\n"))
+		warningMsg.WriteString(codeColor.Sprint("    host = \"0.0.0.0\"\n"))
+		warningMsg.WriteString(codeColor.Sprint("}\n"))
+		warningMsg.WriteString(codeColor.Sprint("port := os.Getenv(\"PORT\")\n"))
+		warningMsg.WriteString(codeColor.Sprint("if port == \"\" {\n"))
+		warningMsg.WriteString(codeColor.Sprint("    port = \"80\"\n"))
+		warningMsg.WriteString(codeColor.Sprint("}\n"))
+	default:
+		warningMsg.WriteString(codeColor.Sprint("# Read HOST and PORT from environment variables\n"))
+		warningMsg.WriteString(codeColor.Sprint("# HOST defaults to 0.0.0.0\n"))
+		warningMsg.WriteString(codeColor.Sprint("# PORT defaults to 80\n"))
+	}
+
+	warningMsg.WriteString("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+	fmt.Fprintf(&warningMsg, "Learn more: %s\n\n", GetDeployDocURL(resourceType))
+	warningMsg.WriteString("⚠️  Without reading these variables, your deployment may not bind to the correct address.\n")
+	warningMsg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+	return warningMsg.String()
 }

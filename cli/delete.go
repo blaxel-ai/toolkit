@@ -1,16 +1,15 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
+	"os"
 	"reflect"
 
 	"github.com/blaxel-ai/toolkit/cli/core"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 func init() {
@@ -24,7 +23,7 @@ func DeleteCmd() *cobra.Command {
 	var recursive bool
 	cmd := &cobra.Command{
 		Use:   "delete",
-		Short: "Delete a resource",
+		Short: "Delete resources from your workspace",
 		Long: `Delete Blaxel resources from your workspace.
 
 WARNING: Deletion is permanent and cannot be undone. Resources are immediately
@@ -57,6 +56,15 @@ separately if needed.`,
   bl delete volume vol1 vol2 vol3
   bl delete agent agent1 agent2
 
+  # Delete a snapshot (removed from the workspace, source sandbox untouched)
+  bl delete snapshot 6f1c2e3a-8b4d-4c2e-9f0a-1d2e3f4a5b6c
+
+  # Delete a sandbox preview
+  bl delete sandbox my-sandbox preview my-preview
+
+  # Delete a sandbox preview token
+  bl delete sandbox my-sandbox preview my-preview token my-token
+
   # Delete from YAML file
   bl delete -f my-resource.yaml
 
@@ -68,7 +76,22 @@ separately if needed.`,
 
   # Safe deletion workflow
   bl get agent my-agent    # Review resource first
-  bl delete agent my-agent # Delete after confirmation`,
+  bl delete agent my-agent # Delete after confirmation
+
+  # --- Bulk deletion with jq filtering ---
+  # WARNING: Bulk deletions are irreversible. Always preview first!
+
+  # STEP 1: Preview what would be deleted (ALWAYS DO THIS FIRST)
+  bl get jobs -o json | jq -r '.[] | select(.status == "DELETING") | .metadata.name'
+
+  # STEP 2: After verifying the list, proceed with deletion
+  bl delete jobs $(bl get jobs -o json | jq -r '.[] | select(.status == "DELETING") | .metadata.name')
+
+  # More bulk deletion examples (always preview first):
+  bl delete sandboxes $(bl get sandboxes -o json | jq -r '.[] | select(.status == "FAILED") | .metadata.name')
+  bl delete agents $(bl get agents -o json | jq -r '.[] | select(.metadata.name | contains("test")) | .metadata.name')
+  bl delete volumes $(bl get volumes -o json | jq -r '.[] | select(.metadata.labels.environment == "dev") | .metadata.name')
+  bl delete sandboxes $(bl get sandboxes -o json | jq -r '.[] | select(.metadata.name | test("^temp-")) | .metadata.name')`,
 		Run: func(cmd *cobra.Command, args []string) {
 			results, err := core.GetResults("delete", filePath, recursive)
 			if err != nil {
@@ -77,21 +100,35 @@ separately if needed.`,
 				core.ExitWithError(err)
 			}
 
-			// À ce stade, results contient tous vos documents YAML
+			// At this point, results contains all your YAML documents
 			hasFailures := false
+			allFailuresExpected := true
+			var deleted []deleteEntry
+			var failed []deleteEntry
 			for _, result := range results {
 				for _, resource := range core.GetResources() {
 					if resource.Kind == result.Kind {
 						name := result.Metadata.(map[string]interface{})["name"].(string)
 						if err := DeleteFn(resource, name); err != nil {
 							hasFailures = true
+							if !core.IsExpectedCLIError(err) {
+								allFailuresExpected = false
+							}
+							failed = append(failed, deleteEntry{Kind: resource.Kind, Name: name})
+						} else {
+							deleted = append(deleted, deleteEntry{Kind: resource.Kind, Name: name})
 						}
 					}
 				}
 			}
 
+			printDeleteStructuredOutput(deleted, failed)
 			if hasFailures {
-				core.ExitWithError(fmt.Errorf("one or more deletions failed"))
+				err := fmt.Errorf("one or more deletions failed")
+				if allFailuresExpected {
+					err = core.MarkExpectedError(err, core.CLIErrorOperational)
+				}
+				core.ExitWithError(err)
 			}
 		},
 	}
@@ -117,24 +154,53 @@ separately if needed.`,
 			continue
 		}
 
+		// Capture resource kind in closure for ValidArgsFunction
+		resourceKind := resource.Kind
+
 		subcmd := &cobra.Command{
-			Use:     fmt.Sprintf("%s name [name...] [flags]", resource.Singular),
-			Aliases: aliases,
-			Short:   fmt.Sprintf("Delete %s", resource.Singular),
+			Use:               fmt.Sprintf("%s name [name...] [flags]", resource.Singular),
+			Aliases:           aliases,
+			Short:             fmt.Sprintf("Delete one or more %s", resource.Plural),
+			ValidArgsFunction: GetResourceValidArgsFunction(resourceKind),
 			Run: func(cmd *cobra.Command, args []string) {
 				if len(args) == 0 {
-					err := fmt.Errorf("no resource name provided")
+					err := core.MarkExpectedError(
+						fmt.Errorf("no resource name provided"),
+						core.CLIErrorValidation,
+					)
 					fmt.Println(err)
 					core.ExitWithError(err)
 				}
+
+				// Handle nested resource deletion for sandboxes
+				if resource.Kind == "Sandbox" && len(args) >= 3 {
+					if DeleteSandboxPreviewNestedResource(args) {
+						return
+					}
+				}
+
 				hasFailures := false
+				allFailuresExpected := true
+				var deleted []deleteEntry
+				var failed []deleteEntry
 				for _, name := range args {
 					if err := DeleteFn(resource, name); err != nil {
 						hasFailures = true
+						if !core.IsExpectedCLIError(err) {
+							allFailuresExpected = false
+						}
+						failed = append(failed, deleteEntry{Kind: resource.Kind, Name: name})
+					} else {
+						deleted = append(deleted, deleteEntry{Kind: resource.Kind, Name: name})
 					}
 				}
+				printDeleteStructuredOutput(deleted, failed)
 				if hasFailures {
-					core.ExitWithError(fmt.Errorf("one or more deletions failed"))
+					err := fmt.Errorf("one or more deletions failed")
+					if allFailuresExpected {
+						err = core.MarkExpectedError(err, core.CLIErrorOperational)
+					}
+					core.ExitWithError(err)
 				}
 			},
 		}
@@ -145,34 +211,45 @@ separately if needed.`,
 }
 
 func DeleteFn(resource *core.Resource, name string) error {
+	if resource.Delete == nil {
+		hint := nestedResourceHint(resource, "delete")
+		err := core.MarkExpectedError(
+			fmt.Errorf("'bl delete %s' is not supported directly.%s", resource.Singular, hint),
+			core.CLIErrorValidation,
+		)
+		fmt.Fprintln(os.Stderr, err)
+		return err
+	}
+
 	ctx := context.Background()
+
 	// Use reflect to call the function
 	funcValue := reflect.ValueOf(resource.Delete)
 	if funcValue.Kind() != reflect.Func {
 		err := fmt.Errorf("fn is not a valid function")
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		return err
 	}
 
-	// Determine the number of parameters the function expects
-	funcType := funcValue.Type()
-	numIn := funcType.NumIn()
-	isVariadic := funcType.IsVariadic()
-
-	// Calculate the number of required (non-variadic) parameters
-	requiredParams := numIn
-	if isVariadic {
-		requiredParams = numIn - 1 // Exclude the variadic parameter
-	}
-
-	// Build arguments - start with the ones we have
+	// Build arguments: (ctx, name, ...opts)
 	fnargs := []reflect.Value{reflect.ValueOf(ctx), reflect.ValueOf(name)}
 
-	// Fill in any additional required parameters with zero values
-	for i := len(fnargs); i < requiredParams; i++ {
-		fnargs = append(fnargs, reflect.Zero(funcType.In(i)))
+	// Check if the function expects more arguments (e.g., params struct)
+	// Some SDK methods may require (ctx, name, params, ...opts)
+	// We need to add zero values for any non-variadic params between name and the variadic opts
+	funcType := funcValue.Type()
+	if funcType.NumIn() > 2 {
+		// For variadic functions, the last param is the variadic (e.g., ...option.RequestOption)
+		// We need to add parameters between index 2 and the variadic parameter
+		lastNonVariadicIdx := funcType.NumIn()
+		if funcType.IsVariadic() {
+			lastNonVariadicIdx = funcType.NumIn() - 1
+		}
+		for i := 2; i < lastNonVariadicIdx; i++ {
+			paramsType := funcType.In(i)
+			fnargs = append(fnargs, reflect.Zero(paramsType))
+		}
 	}
-	// Note: variadic reqEditors will be handled automatically by Call
 
 	// Call the function with the arguments
 	results := funcValue.Call(fnargs)
@@ -183,37 +260,54 @@ func DeleteFn(resource *core.Resource, name string) error {
 	}
 
 	if err, ok := results[1].Interface().(error); ok && err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		return err
 	}
 
-	// Check if the first result is a pointer to http.Response
-	response, ok := results[0].Interface().(*http.Response)
-	if !ok {
-		err := fmt.Errorf("the result is not a pointer to http.Response")
-		fmt.Println(err)
-		return err
+	// The new SDK returns typed responses, not *http.Response
+	// Success if we get here without error
+	outputFmt := core.GetOutputFormat()
+	if outputFmt != "json" && outputFmt != "yaml" {
+		fmt.Printf("Resource %s:%s deleted\n", resource.Kind, name)
 	}
-	// Read the content of http.Response.Body
-	defer func() { _ = response.Body.Close() }() // Ensure to close the ReadCloser
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, response.Body); err != nil {
-		fmt.Println(err)
-		return err
-	}
-
-	if response.StatusCode >= 400 {
-		err := core.ErrorHandler(response.Request, resource.Kind, name, buf.String())
-		fmt.Println(err)
-		return err
-	}
-
-	// Check if the content is an array or an object
-	var res interface{}
-	if err := json.Unmarshal(buf.Bytes(), &res); err != nil {
-		fmt.Println(err)
-		return err
-	}
-	fmt.Printf("Resource %s:%s deleted\n", resource.Kind, name)
 	return nil
+}
+
+type deleteEntry struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+}
+
+func printDeleteStructuredOutput(deleted []deleteEntry, failed []deleteEntry) {
+	outputFmt := core.GetOutputFormat()
+	if outputFmt != "json" && outputFmt != "yaml" {
+		return
+	}
+
+	type deleteOutput struct {
+		Deleted []deleteEntry `json:"deleted"`
+		Failed  []deleteEntry `json:"failed"`
+		Success bool          `json:"success"`
+	}
+
+	output := deleteOutput{
+		Deleted: deleted,
+		Failed:  failed,
+		Success: len(failed) == 0,
+	}
+	if output.Deleted == nil {
+		output.Deleted = []deleteEntry{}
+	}
+	if output.Failed == nil {
+		output.Failed = []deleteEntry{}
+	}
+
+	switch outputFmt {
+	case "json":
+		data, _ := json.MarshalIndent(output, "", "  ")
+		fmt.Println(string(data))
+	case "yaml":
+		data, _ := yaml.Marshal(output)
+		fmt.Print(string(data))
+	}
 }

@@ -15,8 +15,15 @@ the CLI in the correct location to avoid version conflicts.
 
 Supported installation methods:
   - Homebrew (brew)
-  - Manual installation (install.sh)
+  - Manual installation (install.sh, or install.ps1 on Windows)
   - Direct binary download
+
+After upgrading, the newly installed CLI refreshes the Blaxel agent skills and
+MCP servers for detected coding agents without setup screens or login. Existing
+custom MCP entries, plugin-managed servers, and externally managed skills are
+kept. Set BL_INSTALL_SKILLS=false or BL_INSTALL_MCP=false to skip either part.
+Automatic refresh is skipped in CI unless the corresponding setting is true.
+If the requested release does not support headless refresh, setup is left alone.
 
 Examples:
   # Upgrade to the latest version
@@ -52,5 +59,5 @@ bl upgrade [flags]
 
 ### SEE ALSO
 
-* [bl](bl.md)	 - Blaxel CLI is a command line tool to interact with Blaxel APIs.
+* [bl](bl.md)	 - Blaxel CLI - manage and deploy AI agents, sandboxes, and resources
 

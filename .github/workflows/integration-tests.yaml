@@ -10,22 +10,28 @@ on:
       - "test/integration/**"
       - "main.go"
 
+concurrency:
+  group: integration-tests-${{ github.head_ref }}
+  cancel-in-progress: true
+
 jobs:
   integration-tests:
     runs-on: ubuntu-latest
+    environment: integration-tests
     permissions:
       contents: read
       pull-requests: read
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: "1.23.x"
+          go-version: "1.27.3"
           check-latest: true
+          cache: true
 
       - name: Install dependencies
         run: |

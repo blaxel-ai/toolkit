@@ -4,7 +4,7 @@ slug: bl_get_functions
 ---
 ## bl get functions
 
-Get a Function
+List all functions or get details of a specific one
 
 ```
 bl get functions [flags]
@@ -13,7 +13,10 @@ bl get functions [flags]
 ### Options
 
 ```
-  -h, --help   help for functions
+      --all             Fetch all pages (may be slow for large collections)
+      --cursor string   Cursor from a previous page to fetch the next page of results
+  -h, --help            help for functions
+      --limit int       Maximum number of items to return (auto-paginates when above 200) (default 200)
 ```
 
 ### Options inherited from parent commands
@@ -29,5 +32,5 @@ bl get functions [flags]
 
 ### SEE ALSO
 
-* [bl get](bl_get.md)	 - Get a resource
+* [bl get](bl_get.md)	 - List or retrieve Blaxel resources in your workspace
 

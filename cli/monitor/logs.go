@@ -3,22 +3,35 @@ package monitor
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	blaxel "github.com/blaxel-ai/sdk-go"
+	"github.com/blaxel-ai/sdk-go/option"
 	"github.com/blaxel-ai/toolkit/cli/core"
-	"github.com/blaxel-ai/toolkit/sdk"
 )
+
+// logBufferAge is the minimum time a log entry must be buffered before display.
+// This allows late-arriving log entries (due to OpenTelemetry batch ingestion
+// delays) to be sorted into the correct chronological position before output.
+const logBufferAge = 4 * time.Second
+
+// bufferedLogEntry represents a log entry with its parsed timestamp for sorting
+// and a fetch time for buffer age tracking.
+type bufferedLogEntry struct {
+	timestamp time.Time
+	message   string
+	fetchedAt time.Time
+}
 
 // BuildLogWatcher watches build logs for a resource
 type BuildLogWatcher struct {
-	client       *sdk.ClientWithResponses
+	client       *blaxel.Client
 	workspace    string
 	resourceType string
 	resourceName string
@@ -28,10 +41,21 @@ type BuildLogWatcher struct {
 	seenLogs     map[string]bool // Track logs we've already shown
 	mu           sync.Mutex
 	startAt      time.Time
+	timeout      time.Duration      // Configurable timeout for the log query window
+	pendingLogs  []bufferedLogEntry // Buffer for ordering before display
+	wg           sync.WaitGroup     // Tracks the watchLogs goroutine
 }
 
-// NewBuildLogWatcher creates a new build log watcher
-func NewBuildLogWatcher(client *sdk.ClientWithResponses, workspace, resourceType, resourceName string, onLog func(string)) *BuildLogWatcher {
+// DefaultBuildTimeout is the default timeout for build log monitoring.
+const DefaultBuildTimeout = 1 * time.Hour
+
+// NewBuildLogWatcher creates a new build log watcher.
+// The timeout parameter controls the log query window duration.
+// Pass 0 to use the default of 1 hour.
+func NewBuildLogWatcher(client *blaxel.Client, workspace, resourceType, resourceName string, onLog func(string), timeout time.Duration) *BuildLogWatcher {
+	if timeout <= 0 {
+		timeout = DefaultBuildTimeout
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &BuildLogWatcher{
 		client:       client,
@@ -42,6 +66,7 @@ func NewBuildLogWatcher(client *sdk.ClientWithResponses, workspace, resourceType
 		ctx:          ctx,
 		cancel:       cancel,
 		seenLogs:     make(map[string]bool),
+		timeout:      timeout,
 	}
 }
 
@@ -59,17 +84,25 @@ func pluralizeResourceType(resourceType string) string {
 func (w *BuildLogWatcher) Start() {
 	// Record the exact start time to avoid fetching logs before watcher begins
 	w.startAt = time.Now().UTC()
+	w.wg.Add(1)
 	go w.watchLogs()
 }
 
-// Stop stops watching build logs
+// Stop stops watching build logs and flushes any buffered entries
 func (w *BuildLogWatcher) Stop() {
 	if w.cancel != nil {
 		w.cancel()
 	}
+	// Wait for the watchLogs goroutine to exit so no in-flight entries
+	// are lost between fetchBuildLogs returning and pendingLogs append.
+	w.wg.Wait()
+	// Flush any remaining buffered logs in sorted order
+	w.flushPendingLogs()
 }
 
 func (w *BuildLogWatcher) watchLogs() {
+	defer w.wg.Done()
+
 	// Initial delay to allow build to start
 	time.Sleep(200 * time.Millisecond)
 
@@ -79,16 +112,19 @@ func (w *BuildLogWatcher) watchLogs() {
 	failureCount := 0
 	maxFailures := 5
 
-	attempt := 0
 	for {
 		select {
 		case <-w.ctx.Done():
 			return
 		case <-ticker.C:
-			attempt++
 			// Fetch all logs each time - we'll deduplicate locally
-			logs, err := w.fetchBuildLogs(0)
+			newEntries, err := w.fetchBuildLogs(0)
 			if err != nil {
+				// Stop cancels an in-flight fetch after build completion. Normal
+				// shutdown must not appear as a log service failure.
+				if w.ctx.Err() != nil {
+					return
+				}
 				failureCount++
 				if failureCount >= maxFailures {
 					w.onLog(fmt.Sprintf("Error: Failed to fetch logs after %d attempts: %v", maxFailures, err))
@@ -104,79 +140,73 @@ func (w *BuildLogWatcher) watchLogs() {
 			// Reset failure count on success
 			failureCount = 0
 
-			// Process new log lines
-			for _, log := range logs {
-				w.onLog(log)
+			// Add new entries to the pending buffer
+			w.mu.Lock()
+			w.pendingLogs = append(w.pendingLogs, newEntries...)
+
+			// Sort all pending logs by their original timestamp
+			sort.Slice(w.pendingLogs, func(i, j int) bool {
+				return w.pendingLogs[i].timestamp.Before(w.pendingLogs[j].timestamp)
+			})
+
+			// Display entries sequentially from the front of the buffer
+			// that have been buffered long enough for late-arriving logs
+			// to settle into their correct sorted position.
+			now := time.Now()
+			displayUpTo := 0
+			for i, entry := range w.pendingLogs {
+				if now.Sub(entry.fetchedAt) >= logBufferAge {
+					displayUpTo = i + 1
+				} else {
+					break
+				}
 			}
+
+			for i := 0; i < displayUpTo; i++ {
+				w.onLog(w.pendingLogs[i].message)
+			}
+			w.pendingLogs = w.pendingLogs[displayUpTo:]
+			w.mu.Unlock()
 		}
 	}
 }
 
-func (w *BuildLogWatcher) fetchBuildLogs(offset int) ([]string, error) {
-	// Calculate time window: from watcher start time to a bit in the future
+// flushPendingLogs outputs all remaining buffered logs in sorted order.
+func (w *BuildLogWatcher) flushPendingLogs() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	sort.Slice(w.pendingLogs, func(i, j int) bool {
+		return w.pendingLogs[i].timestamp.Before(w.pendingLogs[j].timestamp)
+	})
+
+	for _, entry := range w.pendingLogs {
+		w.onLog(entry.message)
+	}
+	w.pendingLogs = nil
+}
+
+func (w *BuildLogWatcher) fetchBuildLogs(offset int) ([]bufferedLogEntry, error) {
+	// Calculate time window: from watcher start time to the configured timeout
 	start := w.startAt.Format("2006-01-02T15:04:05")
-	end := w.startAt.Add(15 * time.Minute).Format("2006-01-02T15:04:05")
+	end := w.startAt.Add(w.timeout).Format("2006-01-02T15:04:05")
 
-	workspace := w.workspace
-
-	// Build URL with proper encoding
-	baseURL := core.GetBaseURL()
-
-	// Create URL with query parameters
-	u, err := url.Parse(baseURL + "/observability/logs")
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse URL: %w", err)
-	}
-
-	// Add query parameters
-	q := u.Query()
-	q.Set("start", start)
-	q.Set("end", end)
-	q.Set("resourceType", pluralizeResourceType(w.resourceType))
-	q.Set("workloadIds", w.resourceName)
-	q.Set("type", "all")
-	q.Set("traceId", "")
-	q.Set("limit", "1000")
-	q.Set("offset", fmt.Sprintf("%d", offset))
-	q.Set("severity", "all,UNKNOWN,TRACE,DEBUG,INFO,WARNING,ERROR,FATAL")
-	q.Set("search", "")
-	q.Set("taskId", "")
-	q.Set("executionId", "")
-	q.Set("interval", "60")
-	q.Set("workspace", workspace)
-	u.RawQuery = q.Encode()
-
-	req, err := http.NewRequest("GET", u.String(), nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	// Add authentication headers
-	credentials := sdk.LoadCredentials(workspace)
-	if credentials.IsValid() {
-		if credentials.AccessToken != "" {
-			req.Header.Set("X-Blaxel-Authorization", fmt.Sprintf("Bearer %s", credentials.AccessToken))
-		}
-		if credentials.APIKey != "" {
-			req.Header.Set("X-Blaxel-Authorization", fmt.Sprintf("Bearer %s", credentials.APIKey))
-		}
-		if workspace != "" {
-			req.Header.Set("X-Blaxel-Workspace", workspace)
-		}
-	}
-
-	// Make the request
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		w.onLog(fmt.Sprintf("[response] http error: %v", err))
-		return nil, fmt.Errorf("failed to fetch logs: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
+	// Build query options
+	queryOpts := []option.RequestOption{
+		option.WithQuery("start", start),
+		option.WithQuery("end", end),
+		option.WithQuery("resourceType", pluralizeResourceType(w.resourceType)),
+		option.WithQuery("workloadIds", w.resourceName),
+		option.WithQuery("type", "all"),
+		option.WithQuery("traceId", ""),
+		option.WithQuery("limit", "1000"),
+		option.WithQuery("offset", fmt.Sprintf("%d", offset)),
+		option.WithQuery("severity", "all,UNKNOWN,TRACE,DEBUG,INFO,WARNING,ERROR,FATAL"),
+		option.WithQuery("search", ""),
+		option.WithQuery("taskId", ""),
+		option.WithQuery("executionId", ""),
+		option.WithQuery("interval", "60"),
+		option.WithQuery("workspace", w.workspace),
 	}
 
 	// Parse the response
@@ -190,32 +220,48 @@ func (w *BuildLogWatcher) fetchBuildLogs(offset int) ([]string, error) {
 		TotalCount int `json:"totalCount"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	// Use the SDK client which handles auth middleware automatically
+	err := w.client.Get(w.ctx, "/observability/logs", nil, &response, queryOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch logs: %w", err)
 	}
 
 	_, ok := response[w.resourceName]
 	if !ok {
-		return nil, fmt.Errorf("resource %s not found", w.resourceName)
+		return nil, core.MarkExpectedError(
+			fmt.Errorf("resource %s not found", w.resourceName),
+			core.CLIErrorNotFound,
+		)
 	}
-	// Extract messages from the logs
-	var messages []string
+
+	// Extract log entries with parsed timestamps for proper ordering
+	now := time.Now()
+	var entries []bufferedLogEntry
 	if resourceData, ok := response[w.resourceName]; ok {
-		// Return logs with deduplication check
 		w.mu.Lock()
 		defer w.mu.Unlock()
 
 		for _, log := range resourceData.Logs {
-			// Use timestamp + message as unique key
+			// Use timestamp + message as unique key for deduplication
 			key := fmt.Sprintf("%s:%s", log.Timestamp, log.Message)
 			if !w.seenLogs[key] {
 				w.seenLogs[key] = true
-				messages = append(messages, log.Message)
+				ts, parseErr := time.Parse(time.RFC3339Nano, log.Timestamp)
+				if parseErr != nil {
+					// Fall back to zero time if parsing fails; entry still
+					// sorts to the front so it is displayed promptly.
+					ts = time.Time{}
+				}
+				entries = append(entries, bufferedLogEntry{
+					timestamp: ts,
+					message:   log.Message,
+					fetchedAt: now,
+				})
 			}
 		}
 	}
 
-	return messages, nil
+	return entries, nil
 }
 
 // LogEntry represents a single log entry with timestamp
@@ -226,6 +272,7 @@ type LogEntry struct {
 
 // LogFetcher fetches logs for a resource with custom time ranges
 type LogFetcher struct {
+	client       *blaxel.Client
 	workspace    string
 	resourceType string
 	resourceName string
@@ -238,8 +285,9 @@ type LogFetcher struct {
 }
 
 // NewLogFetcher creates a new log fetcher
-func NewLogFetcher(workspace, resourceType, resourceName string, startTime, endTime time.Time, severity, search, taskID, executionID string) *LogFetcher {
+func NewLogFetcher(client *blaxel.Client, workspace, resourceType, resourceName string, startTime, endTime time.Time, severity, search, taskID, executionID string) *LogFetcher {
 	return &LogFetcher{
+		client:       client,
 		workspace:    workspace,
 		resourceType: resourceType,
 		resourceName: resourceName,
@@ -254,87 +302,42 @@ func NewLogFetcher(workspace, resourceType, resourceName string, startTime, endT
 
 // FetchLogs fetches logs for the configured time range
 func (lf *LogFetcher) FetchLogs() ([]LogEntry, error) {
-	return lf.fetchLogsFromAPI(0)
+	return lf.FetchLogsContext(context.Background())
+}
+
+// FetchLogsContext is FetchLogs bounded by ctx.
+func (lf *LogFetcher) FetchLogsContext(ctx context.Context) ([]LogEntry, error) {
+	return lf.fetchLogsFromAPI(ctx, 0)
 }
 
 // fetchLogsFromAPI fetches logs from the Blaxel API
-func (lf *LogFetcher) fetchLogsFromAPI(offset int) ([]LogEntry, error) {
-	baseURL := core.GetBaseURL()
-
-	// Create URL with query parameters
-	u, err := url.Parse(baseURL + "/observability/logs")
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse URL: %w", err)
-	}
-
+func (lf *LogFetcher) fetchLogsFromAPI(ctx context.Context, offset int) ([]LogEntry, error) {
 	// Format times in UTC (matching the curl format)
 	start := lf.startTime.UTC().Format("2006-01-02T15:04:05")
 	end := lf.endTime.UTC().Format("2006-01-02T15:04:05")
-
-	// Add query parameters
-	q := u.Query()
-	q.Set("start", start)
-	q.Set("end", end)
-	q.Set("resourceType", pluralizeResourceType(lf.resourceType))
-	q.Set("workloadIds", lf.resourceName)
-	q.Set("type", "all")
-	q.Set("traceId", "")
-	q.Set("limit", "1000")
-	q.Set("offset", fmt.Sprintf("%d", offset))
 
 	// Set severity - use user-provided or default to all
 	severityFilter := lf.severity
 	if severityFilter == "" {
 		severityFilter = "FATAL,ERROR,WARNING,INFO,DEBUG,TRACE,UNKNOWN"
 	}
-	q.Set("severity", severityFilter)
 
-	// Set search filter
-	q.Set("search", lf.search)
-
-	// Set job-specific filters
-	q.Set("taskId", lf.taskID)
-	q.Set("executionId", lf.executionID)
-
-	// Set interval (required by API)
-	q.Set("interval", "60")
-
-	q.Set("workspace", lf.workspace)
-	u.RawQuery = q.Encode()
-
-	// Create request
-	req, err := http.NewRequestWithContext(context.Background(), "GET", u.String(), nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	// Add authentication headers
-	credentials := sdk.LoadCredentials(lf.workspace)
-	if !credentials.IsValid() {
-		return nil, fmt.Errorf("no valid credentials found for workspace '%s'", lf.workspace)
-	}
-
-	authProvider := sdk.GetAuthProvider(credentials, lf.workspace, core.GetBaseURL())
-	headers, err := authProvider.GetHeaders()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get authentication headers: %v", err)
-	}
-
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-
-	// Make the request
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch logs: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
+	// Build query options
+	queryOpts := []option.RequestOption{
+		option.WithQuery("start", start),
+		option.WithQuery("end", end),
+		option.WithQuery("resourceType", pluralizeResourceType(lf.resourceType)),
+		option.WithQuery("workloadIds", lf.resourceName),
+		option.WithQuery("type", "all"),
+		option.WithQuery("traceId", ""),
+		option.WithQuery("limit", "1000"),
+		option.WithQuery("offset", fmt.Sprintf("%d", offset)),
+		option.WithQuery("severity", severityFilter),
+		option.WithQuery("search", lf.search),
+		option.WithQuery("taskId", lf.taskID),
+		option.WithQuery("executionId", lf.executionID),
+		option.WithQuery("interval", "60"),
+		option.WithQuery("workspace", lf.workspace),
 	}
 
 	// Parse the response
@@ -348,8 +351,10 @@ func (lf *LogFetcher) fetchLogsFromAPI(offset int) ([]LogEntry, error) {
 		TotalCount int `json:"totalCount"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	// Use the SDK client which handles auth middleware automatically
+	err := lf.client.Get(ctx, "/observability/logs", nil, &response, queryOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch logs: %w", err)
 	}
 
 	// Extract log entries from the specific resource
@@ -374,25 +379,30 @@ func (lf *LogFetcher) fetchLogsFromAPI(offset int) ([]LogEntry, error) {
 
 // LogFollower follows logs in real-time
 type LogFollower struct {
-	workspace    string
-	resourceType string
-	resourceName string
-	startTime    time.Time
-	severity     string
-	search       string
-	taskID       string
-	executionID  string
-	onLog        func(LogEntry)
-	ctx          context.Context
-	cancel       context.CancelFunc
-	seenLogs     map[string]bool
-	mu           sync.Mutex
+	client        *blaxel.Client
+	workspace     string
+	resourceType  string
+	resourceName  string
+	startTime     time.Time
+	severity      string
+	search        string
+	taskID        string
+	executionID   string
+	onLog         func(LogEntry)
+	onError       func(error)
+	onInfo        func(string)
+	ctx           context.Context
+	cancel        context.CancelFunc
+	seenLogs      map[string]bool
+	mu            sync.Mutex
+	errorReported bool // Track if we've already reported an error to avoid spam
 }
 
 // NewLogFollower creates a new log follower
-func NewLogFollower(workspace, resourceType, resourceName string, startTime time.Time, severity, search, taskID, executionID string, onLog func(LogEntry)) *LogFollower {
+func NewLogFollower(client *blaxel.Client, workspace, resourceType, resourceName string, startTime time.Time, severity, search, taskID, executionID string, onLog func(LogEntry), onError func(error), onInfo func(string)) *LogFollower {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &LogFollower{
+		client:       client,
 		workspace:    workspace,
 		resourceType: resourceType,
 		resourceName: resourceName,
@@ -402,6 +412,8 @@ func NewLogFollower(workspace, resourceType, resourceName string, startTime time
 		taskID:       taskID,
 		executionID:  executionID,
 		onLog:        onLog,
+		onError:      onError,
+		onInfo:       onInfo,
 		ctx:          ctx,
 		cancel:       cancel,
 		seenLogs:     make(map[string]bool),
@@ -424,20 +436,55 @@ func (lf *LogFollower) followLogs() {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 
-	// Initial fetch - get existing logs from the specified start time
-	// Use a far future end time to get all available logs
-	futureTime := time.Now().UTC().Add(24 * time.Hour)
-	fetcher := NewLogFetcher(lf.workspace, lf.resourceType, lf.resourceName, lf.startTime, futureTime, lf.severity, lf.search, lf.taskID, lf.executionID)
-	logs, err := fetcher.FetchLogs()
-	if err == nil {
-		lf.mu.Lock()
-		for _, log := range logs {
-			// Use timestamp + message as unique key for deduplication
-			key := fmt.Sprintf("%s:%s", log.Timestamp, log.Message)
-			lf.onLog(log)
-			lf.seenLogs[key] = true
+	// Initial fetch - try to find logs, going back in time if needed
+	// Use exponential backoff: 1h, 2h, 4h, 8h, 16h (up to 24h max)
+	now := time.Now().UTC()
+	futureTime := now.Add(24 * time.Hour)
+	maxLookback := 24 * time.Hour
+	lookbackStep := 1 * time.Hour
+
+	currentStartTime := lf.startTime
+	foundLogs := false
+
+	for !foundLogs {
+		// Check if we've exceeded the maximum lookback
+		if now.Sub(currentStartTime) > maxLookback {
+			if lf.onInfo != nil {
+				lf.onInfo("No logs found in the last 24 hours. Waiting for new logs...")
+			}
+			break
 		}
-		lf.mu.Unlock()
+
+		fetcher := NewLogFetcher(lf.client, lf.workspace, lf.resourceType, lf.resourceName, currentStartTime, futureTime, lf.severity, lf.search, lf.taskID, lf.executionID)
+		logs, err := fetcher.FetchLogs()
+		if err != nil {
+			// Report error on initial fetch
+			if lf.onError != nil {
+				lf.onError(fmt.Errorf("failed to fetch logs: %w", err))
+			}
+			lf.errorReported = true
+			break
+		}
+
+		if len(logs) > 0 {
+			foundLogs = true
+			lf.mu.Lock()
+			for _, log := range logs {
+				// Use timestamp + message as unique key for deduplication
+				key := fmt.Sprintf("%s:%s", log.Timestamp, log.Message)
+				lf.onLog(log)
+				lf.seenLogs[key] = true
+			}
+			lf.mu.Unlock()
+		} else {
+			// Go back by current step, then double the step (exponential backoff)
+			currentStartTime = currentStartTime.Add(-lookbackStep)
+			lookbackStep *= 2
+			// Cap at remaining time to max lookback
+			if lookbackStep > maxLookback {
+				lookbackStep = maxLookback
+			}
+		}
 	}
 
 	// Set start time for subsequent fetches to current time minus a buffer
@@ -454,12 +501,20 @@ func (lf *LogFollower) followLogs() {
 			currentTime := time.Now().UTC()
 			futureTime := currentTime.Add(24 * time.Hour)
 
-			fetcher := NewLogFetcher(lf.workspace, lf.resourceType, lf.resourceName, lastFetchTime, futureTime, lf.severity, lf.search, lf.taskID, lf.executionID)
+			fetcher := NewLogFetcher(lf.client, lf.workspace, lf.resourceType, lf.resourceName, lastFetchTime, futureTime, lf.severity, lf.search, lf.taskID, lf.executionID)
 			logs, err := fetcher.FetchLogs()
 			if err != nil {
+				// Report error only once to avoid spam
+				if !lf.errorReported && lf.onError != nil {
+					lf.onError(fmt.Errorf("failed to fetch logs: %w", err))
+					lf.errorReported = true
+				}
 				// Continue on error but don't update last fetch time
 				continue
 			}
+
+			// Reset error flag on successful fetch
+			lf.errorReported = false
 
 			lf.mu.Lock()
 			for _, log := range logs {
@@ -486,7 +541,7 @@ func PluralizeResourceType(resourceType string) string {
 
 // StreamBuildLogs streams build logs from an HTTP response
 func StreamBuildLogs(resp *http.Response, onLog func(string)) error {
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	reader := bufio.NewReader(resp.Body)
 	for {

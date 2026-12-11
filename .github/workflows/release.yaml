@@ -8,26 +8,37 @@ on:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # Only v* tags can read this environment's app key.
+    environment: release
     permissions:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Create a GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: toolkit,controlplane,homebrew-blaxel,agent-skills
+          permission-contents: write
+      - uses: actions/checkout@v6
       - name: Copy definition
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global url."https://.:${{ secrets.GH_PAT }}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/".insteadOf "https://github.com/"
           git clone https://github.com/${{ github.repository_owner }}/controlplane
           cp controlplane/api/api/definitions/controlplane.yml ./definition.yml
           rm -rf controlplane
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: "1.23.x"
+          go-version: "1.27.3"
           check-latest: true
+          cache: true
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@v7
         with:
           # either 'goreleaser' (default) or 'goreleaser-pro'
           distribution: goreleaser
@@ -35,10 +46,17 @@ jobs:
           version: "~> v2"
           args: release --clean
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
       - name: Upload assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: blaxel
           path: dist/*
+      - name: Trigger agent-skills CLI docs update
+        uses: peter-evans/repository-dispatch@v4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          repository: blaxel-ai/agent-skills
+          event-type: cli-release

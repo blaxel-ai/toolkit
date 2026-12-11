@@ -4,7 +4,7 @@ slug: bl_serve
 ---
 ## bl serve
 
-Serve a blaxel project
+Start a local development server for your project
 
 ### Synopsis
 
@@ -68,9 +68,9 @@ bl serve [flags]
   -d, --directory string   Serve the project from a sub directory
   -e, --env-file strings   Environment file to load (default [.env])
   -h, --help               help for serve
-  -H, --host string        Bind socket to this port. If 0, an available port will be picked (default "0.0.0.0")
+  -H, --host string        Bind socket to this host. If 0.0.0.0, listens on all interfaces (default "0.0.0.0")
       --hotreload          Watch for changes in the project
-  -p, --port int           Bind socket to this host (default 1338)
+  -p, --port int           Bind socket to this port (default 1338)
   -r, --recursive          Serve the project recursively (default true)
   -s, --secrets strings    Secrets to deploy
 ```
@@ -87,5 +87,5 @@ bl serve [flags]
 
 ### SEE ALSO
 
-* [bl](bl.md)	 - Blaxel CLI is a command line tool to interact with Blaxel APIs.
+* [bl](bl.md)	 - Blaxel CLI - manage and deploy AI agents, sandboxes, and resources
 

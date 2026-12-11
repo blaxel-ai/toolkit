@@ -1,17 +1,5 @@
 ARGS:= $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
 
-sdk:
-	@echo "Downloading controlplane definition from blaxel-ai/controlplane"
-	@curl -H "Authorization: token $$(gh auth token)" \
-		-H "Accept: application/vnd.github.v3.raw" \
-		-o ./definition.yml \
-		https://api.github.com/repos/blaxel-ai/controlplane/contents/api/api/definitions/controlplane.yml?ref=main
-	oapi-codegen -package=sdk \
-		-generate=types,client,spec \
-		-o=sdk/blaxel.go \
-		-templates=./templates/go \
-		definition.yml
-
 # Get git commit hash automatically
 GIT_COMMIT := $(shell git rev-parse HEAD 2>/dev/null || echo "unknown")
 GIT_COMMIT_SHORT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -28,15 +16,10 @@ build:
 		cp ~/.local/bin/blaxel ~/.local/bin/bl; \
 	fi
 
-# Build SDK examples/tests with commit hash
-build-sdk:
-	@echo "🔨 Building SDK with commit: $(GIT_COMMIT_SHORT)"
-	go build -ldflags "-X github.com/blaxel-ai/toolkit/sdk.commitHash=$(GIT_COMMIT)" ./sdk/...
-
 # Development build without goreleaser
 build-dev:
 	@echo "🔨 Development build with commit: $(GIT_COMMIT_SHORT)"
-	go build -ldflags "-X main.version=dev -X main.commit=$(GIT_COMMIT) -X main.date=$(shell date -u +%Y-%m-%dT%H:%M:%SZ) -X main.sentryDSN=$(SENTRY_DSN)" -o ./bin/blaxel ./
+	go build -ldflags "-X main.version=dev -X main.commit=$(GIT_COMMIT) -X main.date=$(shell date -u +%Y-%m-%dT%H:%M:%SZ) -X main.sentryDSN=$(SENTRY_DSN) -X main.posthogKey=$(POSTHOG_KEY)" -o ./bin/blaxel ./
 	cp ./bin/blaxel ~/.local/bin/blaxel;
 	cp ~/.local/bin/blaxel ~/.local/bin/bl;
 	rm -r ./bin;
@@ -45,7 +28,6 @@ build-dev:
 doc:
 	rm -rf docs
 	go run main.go docs --format=markdown --output=docs
-	rm docs/bl_completion_zsh.md docs/bl_completion_bash.md
 
 lint:
 	golangci-lint run
@@ -71,7 +53,6 @@ test-integration:
 
 install:
 	brew install goreleaser
-	uv pip install openapi-python-client
 
 tag:
 	git tag -a v$(ARGS) -m "Release v$(ARGS)"
@@ -84,4 +65,14 @@ clean:
 %:
 	@:
 
-.PHONY: sdk test test-integration
+test-install: test-install-release-lookup
+	@echo "🧪 Running install.sh tests in Docker..."
+	./test/install/run_tests.sh
+
+test-zsh-blaxel-prompt:
+	./contrib/zsh-blaxel-prompt/test.sh
+
+test-install-release-lookup:
+	sh test/install/test_release_lookup.sh
+
+.PHONY: test test-integration test-install test-install-release-lookup test-zsh-blaxel-prompt

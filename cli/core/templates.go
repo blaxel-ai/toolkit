@@ -2,8 +2,8 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -11,13 +11,13 @@ import (
 	"regexp"
 	"slices"
 
-	"github.com/blaxel-ai/toolkit/sdk"
+	blaxel "github.com/blaxel-ai/sdk-go"
 	"github.com/charmbracelet/huh/spinner"
 )
 
 type Templates []Template
 type Template struct {
-	sdk.Template
+	blaxel.Template
 	Language string
 	Type     string
 }
@@ -43,24 +43,32 @@ type IgnoreDir struct {
 
 func RetrieveTemplates(templateType string) (Templates, error) {
 	templates := Templates{}
-	resp, err := client.ListTemplatesWithResponse(context.Background())
+	client := GetClient()
+	if client == nil {
+		return nil, fmt.Errorf("client not initialized")
+	}
+	resp, err := client.Templates.List(context.Background())
 	if err != nil {
+		var apiErr *blaxel.Error
+		if errors.As(err, &apiErr) && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403) {
+			return nil, MarkExpectedError(
+				fmt.Errorf("authentication required: please log in to your workspace using 'bl login'.\nIf you don't have a workspace yet, visit https://app.blaxel.ai to create one"),
+				CLIErrorAuthentication,
+			)
+		}
 		return nil, err
 	}
-	if resp.StatusCode() != http.StatusOK {
-		if resp.StatusCode() == http.StatusUnauthorized || resp.StatusCode() == http.StatusForbidden {
-			//nolint:staticcheck
-			return nil, fmt.Errorf("Authentication required. Please log in to your workspace using 'bl login'.\nIf you don't have a workspace yet, visit https://app.blaxel.ai to create one")
-		}
-		return nil, fmt.Errorf("server error: received HTTP %d response", resp.StatusCode())
+	if resp == nil {
+		return templates, nil
 	}
-	for _, template := range *resp.JSON200 {
-		if template.Topics != nil {
-			if slices.Contains(*template.Topics, templateType) {
+	for _, template := range *resp {
+		if len(template.Topics) > 0 {
+			topics := template.Topics
+			if slices.Contains(topics, templateType) {
 				language := ""
-				if slices.Contains(*template.Topics, "python") {
+				if slices.Contains(topics, "python") {
 					language = "python"
-				} else if slices.Contains(*template.Topics, "typescript") {
+				} else if slices.Contains(topics, "typescript") {
 					language = "typescript"
 				}
 				templates = append(templates, Template{
@@ -70,6 +78,9 @@ func RetrieveTemplates(templateType string) (Templates, error) {
 				})
 			}
 		}
+	}
+	if templateType == "sandbox" {
+		templates = ensureSandboxTemplates(templates)
 	}
 	return templates, nil
 }
@@ -103,7 +114,10 @@ func RetrieveTemplatesWithSpinner(templateType string, noTTY bool, errorPrefix s
 	}
 
 	if len(templates) == 0 {
-		err := fmt.Errorf("no %s templates available. Please contact support", templateType)
+		err := MarkExpectedError(
+			fmt.Errorf("no %s templates available. Please contact support", templateType),
+			CLIErrorOperational,
+		)
 		PrintError(errorPrefix, err)
 		return nil, err
 	}
@@ -223,7 +237,7 @@ func findNextAvailablePort(content string) int {
 func (t Templates) GetLanguages() []string {
 	languages := []string{}
 	for _, template := range t {
-		if !slices.Contains(languages, template.Language) {
+		if template.Language != "" && !slices.Contains(languages, template.Language) {
 			languages = append(languages, template.Language)
 		}
 	}
@@ -242,11 +256,31 @@ func (t Templates) FilterByLanguage(language string) Templates {
 
 func (t Templates) Find(name string) (Template, error) {
 	for _, template := range t {
-		if *template.Name == name {
+		if template.Name == name {
 			return template, nil
 		}
 	}
-	return Template{}, fmt.Errorf("template not found")
+	return Template{}, MarkExpectedError(
+		fmt.Errorf("template not found"),
+		CLIErrorNotFound,
+	)
+}
+
+// templateBranch is the branch every template is cloned from, whatever BL_ENV is.
+//
+// bl used to clone `develop` when BL_ENV was dev or local. The template repos no
+// longer keep `develop` in sync with `main`: fixes land on `main` (the branch
+// customers get), and most `develop` branches stopped moving in December 2025.
+// Cloning `develop` gave dev users stale templates that fail with current
+// tooling, e.g. jobs-ts under pnpm 11+ (ERR_PNPM_IGNORED_BUILDS).
+const templateBranch = "main"
+
+// templateCloneCommand builds the git command that clones a template repository
+// into dir. Both the plain and the interactive install paths use it.
+func templateCloneCommand(url, dir string, extraArgs ...string) *exec.Cmd {
+	args := append([]string{"clone", "-b", templateBranch}, extraArgs...)
+	args = append(args, url, dir)
+	return exec.Command("git", args...)
 }
 
 func (t Template) Clone(opts TemplateOptions) error {
@@ -254,16 +288,11 @@ func (t Template) Clone(opts TemplateOptions) error {
 	if err := os.MkdirAll(opts.Directory, 0755); err != nil {
 		return err
 	}
-	env := os.Getenv("BL_ENV")
-	branch := "main"
-	if env == "dev" || env == "local" {
-		branch = "develop"
-	}
 	if !isCommandAvailable("git") {
 		return fmt.Errorf("git is not available on your system. Please install git and try again")
 	}
 	// We clone in a tmp dir, cause the template can contain variables and they will be evaluated
-	cloneDirCmd := exec.Command("git", "clone", "-b", branch, *t.Url, opts.Directory)
+	cloneDirCmd := templateCloneCommand(t.URL, opts.Directory)
 	if err := cloneDirCmd.Run(); err != nil {
 		return fmt.Errorf("failed to clone templates repository: %w", err)
 	}
@@ -294,8 +323,8 @@ func CreateDefaultTemplateOptions(directory, templateName string, templates Temp
 	// Find the template by name (supports both full name and display name)
 	var foundTemplate *Template
 	for _, template := range templates {
-		key := regexp.MustCompile(`^\d+-`).ReplaceAllString(*template.Name, "")
-		if *template.Name == templateName || key == templateName {
+		key := canonicalTemplateName(template.Name)
+		if template.Name == templateName || key == templateName {
 			foundTemplate = &template
 			break
 		}
@@ -314,7 +343,7 @@ func CreateDefaultTemplateOptions(directory, templateName string, templates Temp
 	return TemplateOptions{
 		ProjectName:  directory, // Use directory name as default project name
 		Directory:    directory,
-		TemplateName: *foundTemplate.Name,
+		TemplateName: foundTemplate.Name,
 		Language:     foundTemplate.Language,
 		Author:       author,
 	}

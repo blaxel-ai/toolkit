@@ -8,21 +8,19 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
+	goruntime "runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
-	"github.com/blaxel-ai/toolkit/sdk"
+	blaxel "github.com/blaxel-ai/sdk-go"
+	"github.com/blaxel-ai/sdk-go/option"
 	"github.com/joho/godotenv"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
 
-var BASE_URL = "https://api.blaxel.ai/v0"
-var APP_URL = "https://app.blaxel.ai"
-var RUN_URL = "https://run.blaxel.ai"
-var REGISTRY_URL = "https://us.registry.blaxel.ai"
 var GITHUB_RELEASES_URL = "https://api.github.com/repos/blaxel-ai/toolkit/releases"
 var UPDATE_CLI_DOC_URL = "https://docs.blaxel.ai/cli-reference/introduction#update"
 
@@ -107,7 +105,7 @@ func writeVersionCache(cache versionCache) error {
 }
 
 func notifyNewVersionAvailable(latestVersion, currentVersion string) {
-	fmt.Printf("%s⚠️  A new version of Blaxel CLI is available: %s%s%s%s (current: %s%s%s)\n%sYou can update by running: %sbl upgrade%s\n%sOr follow the instructions at %s%s%s\n\n%s",
+	fmt.Fprintf(os.Stderr, "%s⚠️  A new version of Blaxel CLI is available: %s%s%s%s (current: %s%s%s)\n%sYou can update by running: %sbl upgrade%s\n%sOr follow the instructions at %s%s%s\n\n%s",
 		colorYellow, colorBold+colorGreen, latestVersion, colorReset, colorYellow, colorBold, currentVersion, colorReset+colorYellow,
 		colorYellow, colorBold+colorGreen, colorReset+colorYellow,
 		colorYellow, colorCyan, UPDATE_CLI_DOC_URL, colorReset+colorYellow, colorReset)
@@ -218,30 +216,11 @@ func isNewerVersion(latestVersion, currentVersion string) bool {
 	return latest.GreaterThan(current)
 }
 
-func initEnv(env string) {
-	switch env {
-	case "dev":
-		BASE_URL = "https://api.blaxel.dev/v0"
-		APP_URL = "https://app.blaxel.dev"
-		RUN_URL = "https://run.blaxel.dev"
-		REGISTRY_URL = "https://eu.registry.blaxel.dev"
-	case "local":
-		BASE_URL = "http://localhost:8080/v0"
-		APP_URL = "http://localhost:3000"
-		RUN_URL = "https://run.blaxel.dev"
-		REGISTRY_URL = "https://eu.registry.blaxel.dev"
-	}
-}
-
-func init() {
-	initEnv(os.Getenv("BL_ENV"))
-}
-
 var envFiles []string
 var config Config
 var workspace string
 var outputFormat string
-var client *sdk.ClientWithResponses
+var client *blaxel.Client
 var verbose bool
 var version string
 
@@ -253,13 +232,23 @@ var skipVersionWarning bool
 var commandSecrets []string
 var rootCmd = &cobra.Command{
 	Use:   "bl",
-	Short: "Blaxel CLI is a command line tool to interact with Blaxel APIs.",
+	Short: "Blaxel CLI - manage and deploy AI agents, sandboxes, and resources",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		// Command paths contain only registered command names, never user args.
+		SetSentryTag("command.class", cmd.CommandPath())
+
+		// bl mcp speaks JSON-RPC on stdout to a coding agent: nothing else may
+		// print there. It reads the login itself, for every request.
+		if IsMCPBridgeCommand(cmd) {
+			return nil
+		}
+
 		// Skip version warning for specific commands/conditions
-		shouldSkipWarning := skipVersionWarning ||
+		shouldSkipWarning := skipVersionWarning || cmd.Name() == "setup" ||
 			cmd.Name() == "__complete" ||
 			cmd.Name() == "completion" ||
 			cmd.Name() == "token" ||
+			cmd.Name() == "upgrade" ||
 			(cmd.Name() == "workspaces" && cmd.Flag("current") != nil && cmd.Flag("current").Changed) ||
 			outputFormat == "json" ||
 			outputFormat == "yaml"
@@ -268,12 +257,16 @@ var rootCmd = &cobra.Command{
 			checkForUpdates(version)
 		}
 
-		// Load .env file for all commands except serve, deploy, run, and apply cause they use envFiles
+		// Load .env file for all commands except serve, deploy, run, and apply cause they use envFiles.
+		// setup and upgrade configure this machine, not a project, so a project's
+		// .env must not steer them (for example CLAUDE_CONFIG_DIR).
 		excludedCommands := map[string]bool{
-			"serve":  true,
-			"deploy": true,
-			"run":    true,
-			"apply":  true,
+			"serve":   true,
+			"deploy":  true,
+			"run":     true,
+			"apply":   true,
+			"setup":   true,
+			"upgrade": true,
 		}
 		if !excludedCommands[cmd.Name()] {
 			if err := godotenv.Load(); err != nil {
@@ -284,21 +277,73 @@ var rootCmd = &cobra.Command{
 			}
 		}
 
-		setEnvs()
+		// Flags are parsed by now: make the resolved workspace (flag > BL_WORKSPACE
+		// > context) authoritative for the whole process and re-initialize the
+		// environment from it. Without this, a -w override keeps the current
+		// context's env, and SDK client constructors that re-derive the workspace
+		// from BL_WORKSPACE/context send requests to the wrong environment
+		// domain (ENG-4262). InitializeEnvironment ends by applying the BL_* URL
+		// overrides, preserving the previous behavior here.
+		if workspace != "" {
+			_ = os.Setenv("BL_WORKSPACE", workspace)
+		}
+		blaxel.InitializeEnvironment(workspace)
 
-		// Skip config reading for deploy command as it handles its own config logic with special type prompting
-		if cmd.Name() != "deploy" {
+		// Skip config reading for deploy and push commands as they handle their own config logic
+		if cmd.Name() != "deploy" && cmd.Name() != "push" {
 			readConfigToml("", true)
 		}
 
-		credentials := sdk.LoadCredentials(workspace)
-		if !credentials.IsValid() && workspace != "" {
-			PrintWarning(fmt.Sprintf("Invalid credentials for workspace '%s'\n", workspace))
-			PrintWarning(fmt.Sprintf("Please run 'bl login %s' to refresh your credentials.\n", workspace))
+		// Check if workspace is required but not available
+		// Commands that don't require a workspace
+		workspaceExemptCommands := map[string]bool{
+			"login":            true,
+			"logout":           true,
+			"setup":            true,
+			"version":          true,
+			"upgrade":          true,
+			"workspaces":       true,
+			"workspace":        true,
+			"ws":               true,
+			"completion":       true,
+			"__complete":       true,
+			"help":             true,
+			"new":              true,
+			"docs":             true,
+			"create-sandbox":   true,
+			"create-job":       true,
+			"create-mcp":       true,
+			"create-agent-app": true,
+		}
+
+		// Check if command or its parent is exempt (for subcommands like "completion zsh")
+		isExempt := workspaceExemptCommands[cmd.Name()]
+		if !isExempt && cmd.Parent() != nil {
+			isExempt = workspaceExemptCommands[cmd.Parent().Name()]
+		}
+
+		if !isExempt {
+			// Check if BL_WORKSPACE is set or if there are workspaces in config
+			if workspace == "" {
+				cfg, _ := blaxel.LoadConfig()
+				if len(cfg.Workspaces) == 0 {
+					PrintError("Login required", fmt.Errorf("no workspace configured. Please run 'bl login' first to authenticate"))
+					Exit(1)
+				}
+			}
+
+			// Skip credential warning when using environment-based authentication
+			if os.Getenv("BL_API_KEY") == "" && os.Getenv("BL_CLIENT_CREDENTIALS") == "" {
+				credentials, _ := blaxel.LoadCredentials(workspace)
+				if !credentials.IsValid() && workspace != "" {
+					PrintWarning(fmt.Sprintf("Invalid credentials for workspace '%s'\n", workspace))
+					PrintWarning(fmt.Sprintf("Please run 'bl login %s' to refresh your credentials.\n", workspace))
+				}
+			}
 		}
 
 		// Get OS/arch and commit info for User-Agent
-		osArch := runtime.GOOS + "/" + runtime.GOARCH
+		osArch := goruntime.GOOS + "/" + goruntime.GOARCH
 		commitHash := "unknown"
 
 		// Check if commit was injected at build time via ldflags
@@ -310,59 +355,110 @@ var rootCmd = &cobra.Command{
 			}
 		}
 
-		headers := map[string]string{
-			"User-Agent": fmt.Sprintf("blaxel/cli/golang/%s (%s) blaxel/%s", version, osArch, commitHash),
+		userAgent := fmt.Sprintf("blaxel/cli/golang/%s (%s) blaxel/%s", version, osArch, commitHash)
+
+		// Build client options
+		opts := []option.RequestOption{
+			option.WithHeader("User-Agent", userAgent),
 		}
 
-		c, err := sdk.NewClientWithCredentials(
-			sdk.RunClientWithCredentials{
-				ApiURL:      BASE_URL,
-				RunURL:      RUN_URL,
-				Credentials: credentials,
-				Workspace:   workspace,
-				Headers:     headers,
-			},
-		)
+		if workspace != "" {
+			opts = append(opts, option.WithWorkspace(workspace))
+		}
+
+		opts = append(opts, rotationSafeClientOptions(workspace)...)
+		c, err := blaxel.NewClientFromConfig(workspace, opts...)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to create client: %w", err)
 		}
 		client = c
 
+		// Resolve and store the authentication source so that error messages
+		// can tell the user where their credentials came from.
+		SetAuthSource(ResolveAuthSource(workspace))
+
 		// Register SDK CLI commands
 		ctx := context.Background()
-		reg := &Operations{
-			BaseURL:     BASE_URL,
-			RunURL:      RUN_URL,
-			AppURL:      APP_URL,
-			RegistryURL: REGISTRY_URL,
-		}
-		client.RegisterCliCommands(reg, ctx)
+		RegisterResourceOperations(ctx)
 
-		// TODO: Handle SDK command registration if needed
 		return nil
 	},
 }
 
-func setEnvs() {
-	if url := os.Getenv("BL_API_URL"); url != "" {
-		BASE_URL = url
-	}
-	if runUrl := os.Getenv("BL_RUN_URL"); runUrl != "" {
-		RUN_URL = runUrl
-	}
-	if appUrl := os.Getenv("BL_APP_URL"); appUrl != "" {
-		APP_URL = appUrl
-	}
-}
-
-func Execute(releaseVersion string, releaseCommit string, releaseDate string) error {
-	setEnvs()
-
+// Register global flags before startup hooks inspect the command line.
+func init() {
 	rootCmd.PersistentFlags().StringVarP(&workspace, "workspace", "w", "", "Specify the workspace name")
 	rootCmd.PersistentFlags().StringVarP(&outputFormat, "output", "o", "", "Output format. One of: pretty,yaml,json,table")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Enable verbose output")
 	rootCmd.PersistentFlags().BoolVarP(&utc, "utc", "u", false, "Enable UTC timezone")
 	rootCmd.PersistentFlags().BoolVarP(&skipVersionWarning, "skip-version-warning", "", false, "Skip version warning")
+}
+
+// IsShellCompletionRequest resolves the shell's internal completion commands
+// using the same global flag definitions as normal CLI execution. Find reads
+// flag metadata without parsing values or changing the active configuration.
+func IsShellCompletionRequest(args []string) bool {
+	if !slices.Contains(args, "__complete") && !slices.Contains(args, "__completeNoDesc") {
+		return false
+	}
+	command := ResolveStartupCommand(args, "__complete", "__completeNoDesc")
+	return command == "__complete" || command == "__completeNoDesc"
+}
+
+// ResolveStartupCommand returns which of names args invoke, reading the
+// global flags as normal execution does, without running anything.
+func ResolveStartupCommand(args []string, names ...string) string {
+	resolver := &cobra.Command{Use: "bl", Version: "startup", DisableSuggestions: true}
+	resolver.PersistentFlags().AddFlagSet(rootCmd.PersistentFlags())
+	resolver.InitDefaultHelpFlag()
+	resolver.InitDefaultVersionFlag()
+	for _, name := range names {
+		resolver.AddCommand(&cobra.Command{Use: name, Args: cobra.ArbitraryArgs})
+	}
+	command, _, err := resolver.Find(args)
+	if err != nil {
+		return ""
+	}
+	return command.Name()
+}
+
+// completeWorkspaceNames returns a list of workspace names from the local config for shell completion
+func completeWorkspaceNames(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	// Load config from ~/.blaxel/config.yaml
+	config, err := blaxel.LoadConfig()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	var names []string
+	for _, ws := range config.Workspaces {
+		if ws.Name != "" {
+			if toComplete == "" || strings.HasPrefix(ws.Name, toComplete) {
+				names = append(names, ws.Name)
+			}
+		}
+	}
+
+	return names, cobra.ShellCompDirectiveNoFileComp
+}
+
+func Execute(releaseVersion string, releaseCommit string, releaseDate string) error {
+	if version == "" {
+		version = releaseVersion
+	}
+	if commit == "" {
+		commit = releaseCommit
+	}
+	if date == "" {
+		date = releaseDate
+	}
+	rootCmd.Version = version
+
+	// Prompt for tracking consent if not already configured
+	promptForTracking()
+
+	// Register workspace flag completion
+	_ = rootCmd.RegisterFlagCompletionFunc("workspace", completeWorkspaceNames)
 
 	// Add all registered commands to the root command
 	for _, cmdFunc := range commandRegistry {
@@ -373,52 +469,24 @@ func Execute(releaseVersion string, releaseCommit string, releaseDate string) er
 	}
 
 	if workspace == "" {
-		workspace = sdk.CurrentContext().Workspace
-		env := sdk.LoadEnv(workspace)
-		initEnv(env)
+		// Check for BL_WORKSPACE environment variable first
+		if envWorkspace := os.Getenv("BL_WORKSPACE"); envWorkspace != "" {
+			workspace = envWorkspace
+		} else {
+			ctx, _ := blaxel.CurrentContext()
+			workspace = ctx.Workspace
+		}
 	}
-	if version == "" {
-		version = releaseVersion
-	}
-	if commit == "" {
-		commit = releaseCommit
-	}
-	if date == "" {
-		date = releaseDate
-	}
+	blaxel.InitializeEnvironment(workspace)
+
 	SetSentryTag("version", version)
 	SetSentryTag("commit", commit)
-	SetSentryTag("workspace", workspace)
+	SetSentryTag("command.class", "bl command-resolution")
+
+	// Track CLI installation (fires once per new version)
+	TrackCLIInstalled(version)
 
 	return rootCmd.Execute()
-}
-
-func GetBaseURL() string {
-	return BASE_URL
-}
-
-func GetRunURL() string {
-	return RUN_URL
-}
-
-func GetAppURL() string {
-	return APP_URL
-}
-
-func GetRegistryURL() string {
-	return REGISTRY_URL
-}
-
-func SetEnvs() {
-	if url := os.Getenv("BL_API_URL"); url != "" {
-		BASE_URL = url
-	}
-	if runUrl := os.Getenv("BL_RUN_URL"); runUrl != "" {
-		RUN_URL = runUrl
-	}
-	if appUrl := os.Getenv("BL_APP_URL"); appUrl != "" {
-		APP_URL = appUrl
-	}
 }
 
 func CheckForUpdates(currentVersion string) {
@@ -447,8 +515,19 @@ func ReadConfigToml(folder string, setDefaultType bool) {
 	readConfigToml(folder, setDefaultType)
 }
 
+// ReadConfigTomlFile is ReadConfigToml for a config file other than blaxel.toml.
+// It also returns the parse error, which ReadConfigToml leaves as a warning.
+func ReadConfigTomlFile(folder, file string, setDefaultType bool) error {
+	return readConfigTomlFile(folder, file, setDefaultType)
+}
+
 func GetConfig() Config {
 	return config
+}
+
+// ResetConfig resets the config to its zero value (useful for testing)
+func ResetConfig() {
+	config = Config{}
 }
 
 // SetConfigType sets the config type
@@ -456,9 +535,19 @@ func SetConfigType(t string) {
 	config.Type = t
 }
 
+// SetConfigImage sets the config image field
+func SetConfigImage(image string) {
+	config.Image = image
+}
+
 // GetClient returns the current client
-func GetClient() *sdk.ClientWithResponses {
+func GetClient() *blaxel.Client {
 	return client
+}
+
+// SetClient sets the client (useful for testing)
+func SetClient(c *blaxel.Client) {
+	client = c
 }
 
 // GetWorkspace returns the current workspace
@@ -531,4 +620,81 @@ func IsCIEnvironment() bool {
 // IsTerminalInteractive returns true if both stdin and stdout are terminals (TTY).
 func IsTerminalInteractive() bool {
 	return term.IsTerminal(int(os.Stdout.Fd())) && term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+// promptForTracking prompts the user for tracking consent if not already configured.
+// Only prompts in interactive mode and not in CI environments.
+func promptForTracking() {
+	// Skip if tracking is already configured
+	if blaxel.IsTrackingConfigured() {
+		return
+	}
+
+	if isTrackingPromptCommandExempt(os.Args) {
+		return
+	}
+
+	// Skip in CI environments
+	if IsCIEnvironment() {
+		return
+	}
+
+	// Skip if not in interactive mode
+	if !IsTerminalInteractive() {
+		return
+	}
+
+	// Prompt user for tracking consent
+	fmt.Println()
+	fmt.Println("Events, properties and opt-outs: " + UsageDisclosureURL)
+	fmt.Print("Enable usage and error reports? [y/N] ")
+
+	var response string
+	_, _ = fmt.Scanln(&response)
+
+	// Default to false (N) - tracking is opt-in
+	enabled := false
+	response = strings.ToLower(strings.TrimSpace(response))
+	if response == "y" || response == "yes" {
+		enabled = true
+	}
+
+	blaxel.SetTracking(enabled)
+
+	if enabled {
+		fmt.Println("✓ Tracking enabled. Thank you for helping improve Blaxel!")
+	} else {
+		fmt.Println("✓ Tracking disabled.")
+	}
+	fmt.Println()
+}
+
+func isTrackingPromptCommandExempt(args []string) bool {
+	if isInstallTrackingCommandExempt(args) {
+		return true
+	}
+	if len(args) <= 1 {
+		return false
+	}
+	// bl setup asks about error reports itself; bl mcp has no terminal;
+	// automatic upgrade refresh never asks.
+	command := ResolveStartupCommand(args[1:], "completion", "__complete", "__completeNoDesc", "version", "setup", "mcp", "upgrade")
+	return command != "" && command != "bl"
+}
+
+// isInstallTrackingCommandExempt reports latency-sensitive, side-effect-free
+// commands that must not wait on the telemetry flush at exit.
+func isInstallTrackingCommandExempt(args []string) bool {
+	if len(args) <= 1 {
+		return false
+	}
+
+	cmd := args[1]
+	return cmd == "completion" || cmd == "__complete" || cmd == "version" || cmd == "--version"
+}
+
+// IsMCPBridgeCommand reports bl mcp, which keeps stdout for JSON-RPC. bl get
+// mcp is an alias of functions and does not match.
+func IsMCPBridgeCommand(cmd *cobra.Command) bool {
+	return cmd.Name() == "mcp" && cmd.Parent() == cmd.Root()
 }

@@ -18,7 +18,7 @@ If you have multiple workspaces authenticated, you can logout from:
 - A specific workspace by providing its name
 - Any workspace interactively by running 'bl logout' without arguments
 
-After logging out, you'll need to run 'bl login <workspace>' again to
+After logging out, you'll need to run 'bl login WORKSPACE' again to
 authenticate before using other commands for that workspace.
 
 Note: Logout is a local operation only. It does not:
@@ -59,5 +59,5 @@ bl logout [workspace] [flags]
 
 ### SEE ALSO
 
-* [bl](bl.md)	 - Blaxel CLI is a command line tool to interact with Blaxel APIs.
+* [bl](bl.md)	 - Blaxel CLI - manage and deploy AI agents, sandboxes, and resources
 

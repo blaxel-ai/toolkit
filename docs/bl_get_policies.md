@@ -4,7 +4,7 @@ slug: bl_get_policies
 ---
 ## bl get policies
 
-Get a Policy
+List all policies or get details of a specific one
 
 ```
 bl get policies [flags]
@@ -13,7 +13,10 @@ bl get policies [flags]
 ### Options
 
 ```
-  -h, --help   help for policies
+      --all             Fetch all pages (may be slow for large collections)
+      --cursor string   Cursor from a previous page to fetch the next page of results
+  -h, --help            help for policies
+      --limit int       Maximum number of items to return (auto-paginates when above 200) (default 200)
 ```
 
 ### Options inherited from parent commands
@@ -29,5 +32,5 @@ bl get policies [flags]
 
 ### SEE ALSO
 
-* [bl get](bl_get.md)	 - Get a resource
+* [bl get](bl_get.md)	 - List or retrieve Blaxel resources in your workspace
 

@@ -14,7 +14,7 @@ This command opens a terminal-based chat interface where you can send messages
 to your agent and see responses in real-time. Perfect for testing agent behavior,
 exploring capabilities, or debugging conversational flows.
 
-The agent must be deployed and in DEPLOYED status. Use 'bl get agent <name>'
+The agent must be deployed and in DEPLOYED status. Use 'bl get agent NAME'
 to check deployment status before chatting.
 
 Local Testing:
@@ -61,6 +61,7 @@ bl chat [agent-name] [flags]
       --header strings   Request headers in 'Key: Value' format. Can be specified multiple times
   -h, --help             help for chat
       --local            Run locally
+  -p, --port int         Port to connect to when using --local (default 1338)
 ```
 
 ### Options inherited from parent commands
@@ -75,5 +76,5 @@ bl chat [agent-name] [flags]
 
 ### SEE ALSO
 
-* [bl](bl.md)	 - Blaxel CLI is a command line tool to interact with Blaxel APIs.
+* [bl](bl.md)	 - Blaxel CLI - manage and deploy AI agents, sandboxes, and resources
 

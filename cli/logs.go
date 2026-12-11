@@ -4,15 +4,13 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"regexp"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	blaxel "github.com/blaxel-ai/sdk-go"
 	"github.com/blaxel-ai/toolkit/cli/core"
 	"github.com/blaxel-ai/toolkit/cli/monitor"
-	"github.com/blaxel-ai/toolkit/sdk"
 	"github.com/spf13/cobra"
 )
 
@@ -57,36 +55,10 @@ func normalizeResourceType(resourceType string) (string, error) {
 		return canonical, nil
 	}
 
-	return "", fmt.Errorf("invalid resource type '%s'. Valid types: sandbox/sbx, job/j, agent/ag, function/fn/mcp", resourceType)
-}
-
-// parseDuration parses time duration strings like "3d", "1h", "10m", "24h"
-func parseDuration(duration string) (time.Duration, error) {
-	re := regexp.MustCompile(`^(\d+)([dhms])$`)
-	matches := re.FindStringSubmatch(duration)
-
-	if len(matches) != 3 {
-		return 0, fmt.Errorf("invalid duration format '%s'. Use format like: 3d, 1h, 10m, 24h", duration)
-	}
-
-	value, err := strconv.Atoi(matches[1])
-	if err != nil {
-		return 0, fmt.Errorf("invalid duration value: %v", err)
-	}
-
-	unit := matches[2]
-	switch unit {
-	case "d":
-		return time.Duration(value) * 24 * time.Hour, nil
-	case "h":
-		return time.Duration(value) * time.Hour, nil
-	case "m":
-		return time.Duration(value) * time.Minute, nil
-	case "s":
-		return time.Duration(value) * time.Second, nil
-	default:
-		return 0, fmt.Errorf("invalid duration unit '%s'. Use: d (days), h (hours), m (minutes), s (seconds)", unit)
-	}
+	return "", core.MarkExpectedError(
+		fmt.Errorf("invalid resource type '%s'. Valid types: sandbox/sbx, job/j, agent/ag, function/fn/mcp", resourceType),
+		core.CLIErrorValidation,
+	)
 }
 
 // parseTimeFlag parses a time string flag value
@@ -110,7 +82,10 @@ func parseTimeFlag(timeStr string) (time.Time, error) {
 		return time.Date(t.Year(), t.Month(), t.Day(), 12, 0, 0, 0, time.UTC), nil
 	}
 
-	return time.Time{}, fmt.Errorf("invalid time format '%s'. Use RFC3339 format (e.g., 2006-01-02T15:04:05Z) or YYYY-MM-DD", timeStr)
+	return time.Time{}, core.MarkExpectedError(
+		fmt.Errorf("invalid time format '%s'. Use RFC3339 format (e.g., 2006-01-02T15:04:05Z) or YYYY-MM-DD", timeStr),
+		core.CLIErrorValidation,
+	)
 }
 
 // validateTimeRange ensures the time range doesn't exceed 3 days
@@ -119,11 +94,17 @@ func validateTimeRange(start, end time.Time) error {
 	maxDuration := 3 * 24 * time.Hour // 3 days
 
 	if duration > maxDuration {
-		return fmt.Errorf("time range exceeds maximum of 3 days (requested: %v)", duration)
+		return core.MarkExpectedError(
+			fmt.Errorf("time range exceeds maximum of 3 days (requested: %v)", duration),
+			core.CLIErrorValidation,
+		)
 	}
 
 	if duration < 0 {
-		return fmt.Errorf("start time must be before end time")
+		return core.MarkExpectedError(
+			fmt.Errorf("start time must be before end time"),
+			core.CLIErrorValidation,
+		)
 	}
 
 	return nil
@@ -139,13 +120,12 @@ func LogsCmd() *cobra.Command {
 		utc          bool
 		severity     string
 		search       string
-		taskID       string
-		executionID  string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "logs RESOURCE_TYPE RESOURCE_NAME",
-		Short: "View logs for a resource",
+		Use:               "logs RESOURCE_TYPE RESOURCE_NAME [NESTED_ARGS...]",
+		Short:             "View and stream logs for agents, jobs, sandboxes, and functions",
+		ValidArgsFunction: GetLogsValidArgsFunction(),
 		Long: `View logs for Blaxel resources.
 
 The logs command displays logs for agents, jobs, sandboxes, and functions.
@@ -156,6 +136,15 @@ Resource Types (with aliases):
 - jobs (job, j, jb)
 - agents (agent, ag)
 - functions (function, fn, mcp, mcps)
+
+Sandbox Process Logs:
+For sandboxes, you can view logs for a specific process by adding the process name:
+  bl logs sandbox my-sandbox my-process
+
+Job Execution Logs:
+For jobs, you can filter logs by execution ID and task ID:
+  bl logs job my-job my-execution-id
+  bl logs job my-job my-execution-id my-task-id
 
 Time Filtering:
 By default, logs from the last 1 hour are displayed.
@@ -184,14 +173,27 @@ Use comma-separated values: --severity ERROR,FATAL
 Search:
 Use --search to filter logs by text content. Only logs containing the search term will be displayed.
 
-Job-Specific Filtering:
-When viewing logs for jobs, you can filter by specific task or execution:
-- --task-id: Filter logs for a specific task ID
-- --execution-id: Filter logs for a specific execution ID
-
 Examples:
   # View logs for a specific sandbox (last 1 hour - default)
   bl logs sandbox my-sandbox
+
+  # View logs for a specific process in a sandbox
+  bl logs sandbox my-sandbox my-process
+
+  # Stream process logs in real-time
+  bl logs sandbox my-sandbox my-process --follow
+
+  # View all logs for a job
+  bl logs job my-job
+
+  # View logs for a specific job execution
+  bl logs job my-job exec-abc123
+
+  # View logs for a specific task within an execution
+  bl logs job my-job exec-abc123 task-456
+
+  # Follow job execution logs in real-time
+  bl logs job my-job exec-abc123 --follow
 
   # Follow logs in real-time (shows last 15 minutes, then streams new logs)
   bl logs sandbox my-sandbox --follow
@@ -201,9 +203,6 @@ Examples:
 
   # View logs from last 3 days
   bl logs job my-job --period 3d
-
-  # View logs with 1 hour period (explicit)
-  bl logs sandbox my-sandbox --period 1h
 
   # View logs for a specific time range
   bl logs agent my-agent --start 2024-01-01T00:00:00Z --end 2024-01-01T23:59:59Z
@@ -220,20 +219,11 @@ Examples:
   # Search for specific text in logs
   bl logs agent my-agent --search "error"
 
-  # Filter job logs by task ID
-  bl logs job my-job --task-id task-123
-
-  # Filter job logs by execution ID
-  bl logs job my-job --execution-id exec-456
-
-  # Combine filters
-  bl logs job my-job --severity ERROR --search "timeout" --task-id task-123
-
   # Using aliases
   bl logs sbx my-sandbox --follow
   bl logs j my-job --period 1h
   bl logs fn my-function --follow`,
-		Args: cobra.ExactArgs(2),
+		Args: cobra.RangeArgs(2, 4),
 		Run: func(cmd *cobra.Command, args []string) {
 			resourceType := args[0]
 			resourceName := args[1]
@@ -245,6 +235,34 @@ Examples:
 				core.ExitWithError(err)
 			}
 
+			// Parse nested arguments based on resource type
+			var executionID, taskID, processName string
+			if len(args) >= 3 {
+				switch canonicalType {
+				case "sandbox":
+					processName = args[2]
+				case "job":
+					executionID = args[2]
+					if len(args) >= 4 {
+						taskID = args[3]
+					}
+				default:
+					err := fmt.Errorf("extra arguments are only valid for sandbox (process) or job (execution/task) resources")
+					core.PrintError("logs", err)
+					core.ExitWithError(err)
+				}
+			}
+
+			// Handle sandbox process logs
+			if canonicalType == "sandbox" && processName != "" {
+				if follow {
+					streamSandboxProcessLogs(resourceName, processName)
+				} else {
+					getSandboxProcessLogs(resourceName, processName)
+				}
+				return
+			}
+
 			// Determine time range
 			var startTime, endTime time.Time
 
@@ -252,20 +270,20 @@ Examples:
 				// Use explicit start and end times
 				startTime, err = parseTimeFlag(startTimeStr)
 				if err != nil {
-					err = fmt.Errorf("invalid start time: %v", err)
+					err = fmt.Errorf("invalid start time: %w", err)
 					core.PrintError("logs", err)
 					core.ExitWithError(err)
 				}
 
 				endTime, err = parseTimeFlag(endTimeStr)
 				if err != nil {
-					err = fmt.Errorf("invalid end time: %v", err)
+					err = fmt.Errorf("invalid end time: %w", err)
 					core.PrintError("logs", err)
 					core.ExitWithError(err)
 				}
 			} else if period != "" {
 				// Use period (e.g., "3d", "1h")
-				duration, err := parseDuration(period)
+				duration, err := core.ParseDuration(period)
 				if err != nil {
 					core.PrintError("logs", err)
 					core.ExitWithError(err)
@@ -277,7 +295,7 @@ Examples:
 				// Only start time provided
 				startTime, err = parseTimeFlag(startTimeStr)
 				if err != nil {
-					err = fmt.Errorf("invalid start time: %v", err)
+					err = fmt.Errorf("invalid start time: %w", err)
 					core.PrintError("logs", err)
 					core.ExitWithError(err)
 				}
@@ -307,7 +325,8 @@ Examples:
 
 			workspace := core.GetWorkspace()
 			if workspace == "" {
-				workspace = sdk.CurrentContext().Workspace
+				ctx, _ := blaxel.CurrentContext()
+				workspace = ctx.Workspace
 			}
 
 			if workspace == "" {
@@ -338,8 +357,6 @@ Examples:
 	cmd.Flags().BoolVar(&utc, "utc", false, "Display timestamps in UTC instead of local timezone")
 	cmd.Flags().StringVar(&severity, "severity", "", "Filter by severity levels (comma-separated): FATAL,ERROR,WARNING,INFO,DEBUG,TRACE,UNKNOWN")
 	cmd.Flags().StringVar(&search, "search", "", "Search for logs containing specific text")
-	cmd.Flags().StringVar(&taskID, "task-id", "", "Filter logs by task ID (job resources only)")
-	cmd.Flags().StringVar(&executionID, "execution-id", "", "Filter logs by execution ID (job resources only)")
 
 	return cmd
 }
@@ -368,7 +385,8 @@ func formatLogOutput(logEntry monitor.LogEntry, noTimestamps bool, utc bool) str
 
 // fetchLogs fetches logs for a given time range
 func fetchLogs(workspace, resourceType, resourceName string, startTime, endTime time.Time, noTimestamps bool, utc bool, severity, search, taskID, executionID string) {
-	fetcher := monitor.NewLogFetcher(workspace, resourceType, resourceName, startTime, endTime, severity, search, taskID, executionID)
+	client := core.GetClient()
+	fetcher := monitor.NewLogFetcher(client, workspace, resourceType, resourceName, startTime, endTime, severity, search, taskID, executionID)
 	logs, err := fetcher.FetchLogs()
 	if err != nil {
 		core.PrintError("logs", err)
@@ -393,9 +411,18 @@ func followLogs(workspace, resourceType, resourceName string, startTime time.Tim
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-	follower := monitor.NewLogFollower(workspace, resourceType, resourceName, startTime, severity, search, taskID, executionID, func(logEntry monitor.LogEntry) {
-		fmt.Println(formatLogOutput(logEntry, noTimestamps, utc))
-	})
+	client := core.GetClient()
+	follower := monitor.NewLogFollower(client, workspace, resourceType, resourceName, startTime, severity, search, taskID, executionID,
+		func(logEntry monitor.LogEntry) {
+			fmt.Println(formatLogOutput(logEntry, noTimestamps, utc))
+		},
+		func(err error) {
+			core.PrintWarning(fmt.Sprintf("Warning: %v\n", err))
+		},
+		func(info string) {
+			core.PrintInfo(info)
+		},
+	)
 
 	follower.Start()
 

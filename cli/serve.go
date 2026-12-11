@@ -30,7 +30,7 @@ func ServeCmd() *cobra.Command {
 		Use:     "serve",
 		Args:    cobra.MaximumNArgs(1),
 		Aliases: []string{"s", "se"},
-		Short:   "Serve a blaxel project",
+		Short:   "Start a local development server for your project",
 		Long: `Start a local development server for your Blaxel project.
 
 This runs your agent or MCP server locally on your machine for rapid
@@ -84,6 +84,54 @@ Workflow:
 				core.ReadConfigToml(folder, true)
 			}
 			config := core.GetConfig()
+
+			// Volume templates cannot be served - they are data volumes, not services
+			if core.IsVolumeTemplate(config.Type) {
+				err := fmt.Errorf("volume templates cannot be served. Use 'bl deploy' to upload volume template files")
+				core.PrintError("Serve", err)
+				core.ExitWithError(err)
+			}
+
+			// Jobs cannot be served - they are batch processes, not persistent servers
+			if config.Type == "job" {
+				// Get job name from config or derive from directory
+				jobName := config.Name
+				if jobName == "" {
+					cwd, _ := os.Getwd()
+					jobName = filepath.Base(filepath.Join(cwd, folder))
+				}
+				jobName = core.Slugify(jobName)
+
+				err := fmt.Errorf("jobs cannot be served as they are batch processes, not persistent servers")
+				core.PrintError("Serve", err)
+				fmt.Println()
+				core.PrintInfo("To run a job locally:")
+				fmt.Printf("  bl run job %s --local --file batches/sample-batch.json\n", jobName)
+				fmt.Println("  Learn more: https://docs.blaxel.ai/Jobs/Develop-a-job")
+				fmt.Println()
+				core.PrintInfo("To run on Blaxel:")
+				fmt.Println("  bl deploy")
+				fmt.Printf("  bl run job %s --data '{\"tasks\": [{\"name\": \"John\"}]}'\n", jobName)
+				fmt.Println("  Learn more: https://docs.blaxel.ai/Jobs/Deploy-a-job")
+				fmt.Println()
+				core.ExitWithError(err)
+			}
+
+			// Check if agent/function code uses HOST/PORT environment variables (warning only for serve)
+			// Agent is the default type, so check if type is "", "agent", or "function"
+			if config.Type == "" || config.Type == "agent" || config.Type == "function" {
+				language := core.ModuleLanguage(folder)
+				if !core.CheckServerEnvUsage(folder, language) {
+					// Use "agent" as default type for documentation URL if type is empty
+					resourceType := config.Type
+					if resourceType == "" {
+						resourceType = "agent"
+					}
+					serverEnvWarning := core.BuildServerEnvWarning(language, resourceType)
+					fmt.Println(serverEnvWarning)
+					fmt.Println()
+				}
+			}
 
 			cwd, err := os.Getwd()
 			if err != nil {
@@ -165,7 +213,10 @@ Workflow:
 							core.Print("echo '[entrypoint]\\nprod = \"your-command\"' > blaxel.toml")
 						}
 					}
-					core.ExitWithError(fmt.Errorf("cannot start server: no entrypoint configured and no language detected"))
+					core.ExitWithError(core.MarkExpectedError(
+						fmt.Errorf("cannot start server: no entrypoint configured and no language detected"),
+						core.CLIErrorValidation,
+					))
 				}
 			}
 
@@ -187,15 +238,15 @@ Workflow:
 			if err := activeProc.Wait(); err != nil {
 				// Only treat as error if we didn't interrupt it ourselves
 				if err.Error() != "signal: interrupt" {
-					core.ExitWithError(err)
+					os.Exit(1)
 				}
 			}
 			os.Exit(0)
 		},
 	}
 
-	cmd.Flags().IntVarP(&port, "port", "p", 1338, "Bind socket to this host")
-	cmd.Flags().StringVarP(&host, "host", "H", "0.0.0.0", "Bind socket to this port. If 0, an available port will be picked")
+	cmd.Flags().IntVarP(&port, "port", "p", 1338, "Bind socket to this port")
+	cmd.Flags().StringVarP(&host, "host", "H", "0.0.0.0", "Bind socket to this host. If 0.0.0.0, listens on all interfaces")
 	cmd.Flags().BoolVarP(&hotreload, "hotreload", "", false, "Watch for changes in the project")
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", true, "Serve the project recursively")
 	cmd.Flags().StringVarP(&folder, "directory", "d", "", "Serve the project from a sub directory")

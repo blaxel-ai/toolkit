@@ -4,7 +4,7 @@ slug: bl
 ---
 ## bl
 
-Blaxel CLI is a command line tool to interact with Blaxel APIs.
+Blaxel CLI - manage and deploy AI agents, sandboxes, and resources
 
 ### Options
 
@@ -21,24 +21,27 @@ Blaxel CLI is a command line tool to interact with Blaxel APIs.
 
 * [bl apply](bl_apply.md)	 - Apply a configuration to a resource by file
 * [bl chat](bl_chat.md)	 - Chat with an agent
-* [bl completion](bl_completion.md)	 - Generate the autocompletion script for the specified shell
-* [bl connect](bl_connect.md)	 - Connect into your sandbox resources
-* [bl create-agent-app](bl_create-agent-app.md)	 - Create a new blaxel agent app
-* [bl create-job](bl_create-job.md)	 - Create a new blaxel job
-* [bl create-mcp-server](bl_create-mcp-server.md)	 - Create a new blaxel mcp server
-* [bl create-sandbox](bl_create-sandbox.md)	 - Create a new blaxel sandbox
-* [bl create-volume-template](bl_create-volume-template.md)	 - Create a new blaxel volume template
-* [bl delete](bl_delete.md)	 - Delete a resource
-* [bl deploy](bl_deploy.md)	 - Deploy on blaxel
-* [bl get](bl_get.md)	 - Get a resource
+* [bl completion](bl_completion.md)	 - Generate shell completion scripts
+* [bl connect](bl_connect.md)	 - Open an interactive terminal session to a sandbox
+* [bl delete](bl_delete.md)	 - Delete resources from your workspace
+* [bl deploy](bl_deploy.md)	 - Build, push, and deploy your project to Blaxel
+* [bl drive](bl_drive.md)	 - Manage drives and drive mounts on sandboxes
+* [bl fork](bl_fork.md)	 - Fork a sandbox into a new sandbox or application
+* [bl get](bl_get.md)	 - List or retrieve Blaxel resources in your workspace
 * [bl login](bl_login.md)	 - Login to Blaxel
 * [bl logout](bl_logout.md)	 - Logout from Blaxel
-* [bl logs](bl_logs.md)	 - View logs for a resource
-* [bl new](bl_new.md)	 - Create a new blaxel resource (agent, mcp, sandbox, job, volume-template)
-* [bl run](bl_run.md)	 - Run a resource on blaxel
-* [bl serve](bl_serve.md)	 - Serve a blaxel project
+* [bl logs](bl_logs.md)	 - View and stream logs for agents, jobs, sandboxes, and functions
+* [bl mcp](bl_mcp.md)	 - Serve the Blaxel MCP server to a coding agent, signed in with your bl login
+* [bl new](bl_new.md)	 - Scaffold a new project from a template (agent, app, mcp, sandbox, job, volume-template)
+* [bl push](bl_push.md)	 - Build and push a container image to the Blaxel registry
+* [bl run](bl_run.md)	 - Execute a resource (agent, model, job, function, sandbox)
+* [bl serve](bl_serve.md)	 - Start a local development server for your project
+* [bl setup](bl_setup.md)	 - Set up Blaxel for your coding agents and log in
+* [bl share](bl_share.md)	 - Share a resource with another workspace
+* [bl skills](bl_skills.md)	 - Manage Blaxel skills for coding agents
 * [bl token](bl_token.md)	 - Retrieve authentication token for a workspace
+* [bl unshare](bl_unshare.md)	 - Unshare a resource from another workspace
 * [bl upgrade](bl_upgrade.md)	 - Upgrade the Blaxel CLI to the latest version
 * [bl version](bl_version.md)	 - Print the version number
-* [bl workspaces](bl_workspaces.md)	 - List all workspaces with the current workspace highlighted, set optionally a new current workspace
+* [bl workspaces](bl_workspaces.md)	 - List workspaces or switch the current workspace
 

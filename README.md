@@ -8,16 +8,29 @@ Blaxel is a platform for deploying production-ready AI agents, MCP servers, sand
 
 ## Installation
 
-### macOS (Homebrew)
+### macOS and Linux
+
+```bash
+curl -fsSL https://blaxel.ai/install.sh | sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://blaxel.ai/install.ps1 | iex
+```
+
+The installer verifies the download against the release checksums, puts `bl` on your PATH with shell completions, then runs `bl setup`: it finds your coding agents (Claude Code, Codex, Cursor and more), installs the Blaxel skills and MCP servers into them, and logs you in. Run `bl setup` again any time to set up new agents. On a fresh install, when the installer detects a coding agent through its environment (no terminal, outside CI), it sets up the agents without screens, then starts any needed browser login and prints its URL for you to confirm; `BL_INSTALL_LOGIN=false` skips the login. Otherwise, without a terminal or in CI, it only installs the CLI; set `BL_INSTALL_SETUP=true` to run the setup with its defaults, or `BL_INSTALL_SETUP=false` to skip it. When setup would otherwise run, reinstalling the latest release outside CI refreshes skills and MCP without repeating setup screens or browser login. Pinned releases retain their previous setup behavior. `VERSION=v0.1.118` installs a given release and `BINDIR=/usr/local/bin` another location.
+
+### Homebrew
 
 ```bash
 brew tap blaxel-ai/blaxel
 brew install blaxel
+bl setup
 ```
 
-### Other Platforms
-
-Download the latest release from [GitHub Releases](https://github.com/blaxel-ai/toolkit/releases) or see [docs.blaxel.ai](https://docs.blaxel.ai/cli-reference/introduction) for detailed installation instructions.
+Releases are also on [GitHub](https://github.com/blaxel-ai/toolkit/releases); see [docs.blaxel.ai](https://docs.blaxel.ai/cli-reference/introduction) for more.
 
 ## Quick Start
 
@@ -69,17 +82,16 @@ Run `bl --help` or `bl <command> --help` for detailed usage.
 - 🔧 [Command Examples](./docs/bl.md)
 - 🚀 [Getting Started Guide](https://docs.blaxel.ai)
 - 📦 [Sample Configurations](./samples)
+- 💻 [ZSH Prompt Plugin](./contrib/zsh-blaxel-prompt) — Display your current Blaxel workspace in the shell prompt
 
 ## Repository Structure
 
 ```
 .
 ├── cli/          # CLI command implementations
-├── sdk/          # Go SDK for Blaxel APIs
-├── vscode/       # VSCode extension
 ├── docs/         # Auto-generated command documentation
 ├── samples/      # Example configurations
-└── templates/    # Code generation templates
+└── test/         # Integration tests
 ```
 
 ## Development
@@ -93,19 +105,28 @@ make build
 # Run tests
 make test
 
-# Generate SDK from OpenAPI spec
-make sdk
+# Update SDK dependency
+go get -u github.com/blaxel-ai/sdk-go@latest
 ```
 
 ## Go SDK
 
-The toolkit includes a Go SDK for programmatic access to Blaxel APIs:
+The toolkit uses the Blaxel Go SDK for programmatic access to Blaxel APIs:
 
 ```go
-import "github.com/blaxel-ai/toolkit/sdk"
+import (
+    blaxel "github.com/blaxel-ai/sdk-go"
+    "github.com/blaxel-ai/sdk-go/option"
+)
 
-// Use the SDK in your Go applications
-client := sdk.NewClient(apiKey)
+// Create a client with API key
+client := blaxel.NewClient(option.WithAPIKey("your-api-key"))
+
+// Or use environment-based authentication
+client, _ := blaxel.NewDefaultClient()
+
+// Use the SDK
+agents, _ := client.Agents.List(ctx)
 ```
 
 ## License

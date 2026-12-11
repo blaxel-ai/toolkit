@@ -3,12 +3,12 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,13 +17,16 @@ import (
 	"archive/zip"
 	"net/http"
 
+	blaxel "github.com/blaxel-ai/sdk-go"
 	"github.com/blaxel-ai/toolkit/cli/core"
 	"github.com/blaxel-ai/toolkit/cli/deploy"
 	mon "github.com/blaxel-ai/toolkit/cli/monitor"
 	"github.com/blaxel-ai/toolkit/cli/server"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/fatih/color"
+	"github.com/moby/patternmatcher"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 func init() {
@@ -41,28 +44,66 @@ func DeployCmd() *cobra.Command {
 	var commandSecrets []string
 	var skipBuild bool
 	var noTTY bool
+	var experimental bool
+	var resourceType string
+	var registryCreds []string
+	var dockerConfigPath string
+	var dockerfile string
+	var configFile string
+	var timeoutStr string
+	var buildEnvPath string
+	var wait bool
 
 	cmd := &cobra.Command{
 		Use:     "deploy",
 		Args:    cobra.ExactArgs(0),
 		Aliases: []string{"d", "dp"},
-		Short:   "Deploy on blaxel",
+		Short:   "Build, push, and deploy your project to Blaxel",
 		Long: `Deploy your Blaxel project to the cloud.
 
 This command packages your code, builds a container image, and deploys it
 to your workspace. The deployment process includes:
-1. Reading configuration from blaxel.toml
+1. Reading configuration from blaxel.toml (or the --config file)
 2. Packaging source code (respects .blaxelignore)
 3. Building container image with your runtime and dependencies
 4. Uploading to Blaxel's container registry
 5. Creating or updating the resource in your workspace
 6. Streaming build and deployment logs (interactive mode)
 
-You must run this command from a directory containing a blaxel.toml file.
+The command reads its configuration from blaxel.toml, or from the file passed
+with --config. By default, it looks for that file in the current directory. Use
+-d to specify a subdirectory containing it (useful for monorepo setups).
+
+Use --dockerfile to select a Dockerfile, or set build.dockerfile in blaxel.toml
+(the flag wins). Paths are relative to the project directory (-d, or the current
+directory) and must stay inside it. The build context is unchanged, so COPY paths
+are unaffected. A custom Dockerfile needs a source build and one project per
+deploy (use --recursive=false when the config lists child packages). It and its
+adjacent .dockerignore are uploaded even if .blaxelignore excludes them.
+
+Use --config to read a config file other than blaxel.toml, such as
+blaxel-v2.toml. The path is relative to the project directory (-d, or the
+current directory), and the file must exist and parse. It is uploaded as
+blaxel.toml, so the build reads it too. It deploys that one project, so
+--config implies --recursive=false. Config files in the same directory share
+one build context; give each its own Dockerfile with build.dockerfile.
+
+If the blaxel.toml contains an 'image' field pointing to a registry image,
+the platform will pull the image and transform it via metamorph before deploying.
+For private registries, supply credentials via --registry-cred or --docker-config.
 
 Interactive vs Non-Interactive:
 - Interactive (default): Shows live logs and deployment progress with TUI
-- Non-interactive (--yes or CI): Runs without interactive UI, suitable for automation
+- Non-interactive (--yes or CI): Runs without interactive UI, suitable for automation.
+  Returns once the code is submitted: exit 0 means accepted, not deployed.
+- Non-interactive with --wait: Waits for this build and rollout (up to --timeout)
+  and exits 1 with the cause, failing Dockerfile step, a short log tail and a next
+  command if it fails or times out. Interactive mode always waits.
+
+With --wait and -o json (or yaml), a failure adds resources[].diagnostics (code,
+phase, cause, step, source, logTail, next). An unchanged redeploy creates no new revision:
+--wait reports that in resources[].note and exits 0. If no build starts within 3
+minutes of the upload, --wait stops with DEPLOY_TIMEOUT instead of waiting for --timeout.
 
 Environment Variables and Secrets:
 Use -e to load .env files or -s to pass secrets directly via command line.
@@ -74,8 +115,20 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 		Example: `  # Basic deployment (interactive mode with live logs)
   bl deploy
 
-  # Non-interactive deployment (for CI/CD)
+  # Non-interactive deployment (for CI/CD); returns once submitted
   bl deploy --yes
+
+  # Non-interactive deployment that waits for build and rollout and explains failures
+  bl deploy --yes --wait --timeout 20m
+
+  # Deploy using a custom Dockerfile
+  bl deploy --dockerfile blaxel.Dockerfile
+
+  # Select a Dockerfile relative to a project subdirectory
+  bl deploy -d sandbox --dockerfile Dockerfile.v2
+
+  # Deploy a variant from its own config file (which can set build.dockerfile)
+  bl deploy --config blaxel-v2.toml
 
   # Deploy with environment variables
   bl deploy -e .env.production
@@ -91,6 +144,12 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 
   # Deploy specific subdirectory in monorepo
   bl deploy -d ./packages/my-agent
+
+  # Deploy specifying a resource type
+  bl deploy --type sandbox
+
+  # Deploy with Docker build args from a .env.build file
+  bl deploy --build-env-file .env.build.production
 
   # Recursively deploy all projects in monorepo
   bl deploy -R`,
@@ -108,13 +167,14 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 			}
 
 			core.SetInteractiveMode(!noTTY)
-			if folder != "" {
-				recursive = false
-				core.ReadSecrets("", envFiles)
-				core.ReadConfigToml(folder, false)
-			} else {
-				// Read config without setting default type, we'll handle that below
-				core.ReadConfigToml("", false)
+
+			// Detect structured output early, before any handleConfigWarning or
+			// interactive prompts, so that warning text never lands on stdout.
+			outputFmt := core.GetOutputFormat()
+			isStructured := outputFmt == "json" || outputFmt == "yaml"
+			if isStructured {
+				noTTY = true
+				core.SetInteractiveMode(false)
 			}
 
 			cwd, err := os.Getwd()
@@ -124,11 +184,37 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 				core.ExitWithError(err)
 			}
 
+			// An explicit config file deploys that one project, like -d, and must exist.
+			explicitConfig := cmd.Flags().Changed("config")
+			if explicitConfig {
+				if err := deploy.ResolveConfigFile(cwd, folder, configFile); err != nil {
+					core.PrintError("Deploy", err)
+					core.ExitWithError(err)
+				}
+				recursive = false
+			}
+
+			if folder != "" {
+				recursive = false
+				core.ReadSecrets("", envFiles)
+			}
+			// Read config without setting default type, we'll handle that below.
+			// Only an explicit file that does not parse is fatal; blaxel.toml keeps its warning.
+			if err := core.ReadConfigTomlFile(folder, configFile, false); err != nil && explicitConfig {
+				err = core.MarkExpectedError(err, core.CLIErrorValidation)
+				core.PrintError("Deploy", err)
+				core.ExitWithError(err)
+			}
+
 			// Additional deployment directory, for blaxel yaml files
 			deployDir := ".blaxel"
 			config := core.GetConfig()
+
 			if config.Name != "" {
 				name = config.Name
+			}
+			if name == "" && config.Image != "" {
+				name = imageRefToName(config.Image)
 			}
 
 			// Slugify the name to ensure it's URL-safe
@@ -136,11 +222,69 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 				name = core.Slugify(name)
 			}
 
+			if cmd.Flags().Changed("dockerfile") && dockerfile == "" {
+				err := deploy.InputError("--dockerfile must not be empty")
+				core.PrintError("Deploy", err)
+				core.ExitWithError(err)
+			}
+
+			// Resolve Docker registry credentials
+			projectDir := filepath.Join(cwd, folder)
+			dockerConfigJSON, dockerErr := core.ResolveDockerConfig(projectDir, registryCreds, dockerConfigPath)
+			if dockerErr != nil {
+				core.PrintError("Deploy", fmt.Errorf("failed to resolve Docker registry credentials: %w", dockerErr))
+				core.ExitWithError(dockerErr)
+			}
+
+			// Resolve build-env args
+			envArgs, buildEnvErr := core.ReadBuildEnv(projectDir, buildEnvPath)
+			if buildEnvErr != nil {
+				core.PrintError("Deploy", fmt.Errorf("failed to read .env.build file: %w", buildEnvErr))
+				core.ExitWithError(buildEnvErr)
+			}
+			var tomlBuildArgs map[string]string
+			if cfg := core.GetConfig(); cfg.Build != nil {
+				tomlBuildArgs = cfg.Build.Args
+			}
+			buildEnvContent, buildArgCount := core.MergeBuildEnvContent(tomlBuildArgs, envArgs)
+			if buildEnvContent != nil {
+				fmt.Printf("Build args: %d variable(s) detected\n", buildArgCount)
+			}
+
+			// Parse timeout
+			deployTimeout := mon.DefaultBuildTimeout
+			if timeoutStr != "" {
+				parsed, parseErr := time.ParseDuration(timeoutStr)
+				if parseErr != nil {
+					core.PrintError("Deploy", fmt.Errorf("invalid timeout value %q: %w (use format like 30m, 1h)", timeoutStr, parseErr))
+					core.ExitWithError(parseErr)
+				}
+				if parsed <= 0 {
+					core.PrintError("Deploy", fmt.Errorf("timeout must be a positive duration, got %q", timeoutStr))
+					core.ExitWithError(core.MarkExpectedError(
+						fmt.Errorf("invalid timeout"),
+						core.CLIErrorValidation,
+					))
+				}
+				deployTimeout = parsed
+			}
+
 			deployment := Deployment{
-				dir:    deployDir,
-				folder: folder,
-				name:   name,
-				cwd:    cwd,
+				dir:              deployDir,
+				folder:           folder,
+				name:             name,
+				cwd:              cwd,
+				experimental:     experimental,
+				dockerConfigJSON: dockerConfigJSON,
+				buildEnvContent:  buildEnvContent,
+				timeout:          deployTimeout,
+				timeoutExplicit:  timeoutStr != "",
+				skipBuild:        skipBuild,
+				configFile:       configFile,
+				nextType:         resourceType,
+			}
+			if config.Name == "" && cmd.Flags().Changed("name") {
+				deployment.nextName = name
 			}
 
 			// Check for blaxel.toml validation warnings first
@@ -150,15 +294,28 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 				core.ClearBlaxelTomlWarning()
 			}
 
-			if !skipBuild {
+			// Determine resource type: flag > config > prompt/default
+			// Must be set before validation so type-specific checks apply
+			if resourceType != "" {
+				core.SetConfigType(resourceType)
+				config.Type = resourceType
+			}
+
+			// Resolve the selection before archive creation or recursive dispatch,
+			// with the type known at this point.
+			deployment.dockerfile, err = deploy.ResolveDockerfile(cwd, folder, dockerfile, config, deployBuildsSource(config, skipBuild), recursive)
+			if err != nil {
+				core.PrintError("Deploy", err)
+				core.ExitWithError(err)
+			}
+
+			if !skipBuild && config.Image == "" {
 				validationWarning := deployment.validateDeploymentConfig(config)
 				if validationWarning != "" {
 					handleConfigWarning(validationWarning, noTTY)
 				}
 			}
-
-			// Check if type is empty and prompt user if in interactive mode
-			if config.Type == "" {
+			if config.Type == "" && resourceType == "" {
 				if core.IsInteractiveMode() {
 					selectedType := core.PromptForDeploymentType()
 					if selectedType != "" {
@@ -169,12 +326,25 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 						os.Exit(0)
 					}
 				} else {
-					core.SetConfigType("agent")
+					core.SetConfigType("sandbox")
+				}
+			}
+
+			// Refresh config after potential type change
+			config = core.GetConfig()
+
+			// Check if agent/function code uses HOST/PORT environment variables
+			if (config.Type == "agent" || config.Type == "function" || config.Type == "application") && !skipBuild && config.Image == "" {
+				projectDir := filepath.Join(cwd, folder)
+				language := core.ModuleLanguage(projectDir)
+				if !core.CheckServerEnvUsage(folder, language) && !deployment.dockerfile.UsesServerEnv() {
+					serverEnvWarning := core.BuildServerEnvWarning(language, config.Type)
+					handleConfigWarning(serverEnvWarning, noTTY)
 				}
 			}
 
 			if recursive {
-				if deployPackage(dryRun, name) {
+				if deployPackage(dryRun, name, wait, timeoutStr) {
 					return
 				}
 			}
@@ -187,28 +357,49 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 			}
 
 			if dryRun {
-				err := deployment.Print(skipBuild)
-				if err != nil {
-					err = fmt.Errorf("error printing blaxel deployment: %w", err)
-					core.PrintError("Deploy", err)
-					core.ExitWithError(err)
+				if isStructured {
+					err := deployment.printDryRunStructuredOutput(outputFmt, skipBuild)
+					if err != nil {
+						err = fmt.Errorf("error printing structured dry run: %w", err)
+						core.PrintError("Deploy", err)
+						core.ExitWithError(err)
+					}
+				} else {
+					err := deployment.Print(skipBuild)
+					if err != nil {
+						err = fmt.Errorf("error printing blaxel deployment: %w", err)
+						core.PrintError("Deploy", err)
+						core.ExitWithError(err)
+					}
 				}
 				return
 			}
 
+			startTime := time.Now()
+
 			if !noTTY {
 				err = deployment.ApplyInteractive()
 			} else {
-				err = deployment.Apply()
-			}
-			if err != nil {
-				err = fmt.Errorf("error applying blaxel deployment: %w", err)
-				core.PrintError("Deploy", err)
-				core.ExitWithError(err)
+				err = deployment.applyNonInteractive(wait)
 			}
 
-			// Only show success message for non-interactive deployments
-			if noTTY {
+			deployFailed := err != nil
+			if deployFailed {
+				err = fmt.Errorf("error applying blaxel deployment: %w", err)
+				if !isStructured {
+					if !deployment.printFailureDiagnostics() {
+						core.PrintError("Deploy", err)
+					}
+					core.ExitWithError(err)
+				}
+			}
+
+			if isStructured {
+				deployment.printStructuredOutput(outputFmt, startTime, deployFailed, err)
+				if deployFailed {
+					core.ExitWithError(err)
+				}
+			} else if noTTY {
 				deployment.Ready()
 			}
 		},
@@ -220,7 +411,16 @@ all projects in a monorepo (looks for blaxel.toml in subdirectories).`,
 	cmd.Flags().StringSliceVarP(&envFiles, "env-file", "e", []string{".env"}, "Environment file to load")
 	cmd.Flags().StringSliceVarP(&commandSecrets, "secrets", "s", []string{}, "Secrets to deploy")
 	cmd.Flags().BoolVarP(&skipBuild, "skip-build", "", false, "Skip the build step")
+	cmd.Flags().StringVarP(&resourceType, "type", "t", "", "Resource type (sandbox, agent, function, job, application). Defaults to blaxel.toml type or 'sandbox'")
 	cmd.Flags().BoolVarP(&noTTY, "yes", "y", false, "Skip interactive mode")
+	cmd.Flags().BoolVar(&wait, "wait", false, "In non-interactive mode, wait for build and rollout, exit 1 on failure and explain it (see --timeout)")
+	cmd.Flags().BoolVar(&experimental, "experimental", false, "Enable experimental features (e.g. USER directive support)")
+	cmd.Flags().StringArrayVarP(&registryCreds, "registry-cred", "c", []string{}, "Registry credentials (format: registry=username:password, repeatable)")
+	cmd.Flags().StringVar(&dockerConfigPath, "docker-config", "", "Path to a Docker config.json file with registry credentials")
+	cmd.Flags().StringVar(&dockerfile, "dockerfile", "", "Dockerfile path relative to the project directory (overrides build.dockerfile in blaxel.toml)")
+	cmd.Flags().StringVar(&configFile, "config", "", "Config file relative to the project directory (default blaxel.toml)")
+	cmd.Flags().StringVar(&timeoutStr, "timeout", "", "Timeout for build and deployment monitoring (e.g. 30m, 1h). Defaults to 1h")
+	cmd.Flags().StringVar(&buildEnvPath, "build-env-file", "", "Path to a build env file with Docker build args (default: auto-detect .env.build)")
 	return cmd
 }
 
@@ -233,12 +433,123 @@ type Deployment struct {
 	cwd                    string
 	progressCallback       func(status string, progress int)
 	uploadProgressCallback func(bytesUploaded, totalBytes int64)
+	callbackSecret         string
+	metadataURL            string
+	experimental           bool
+	dockerConfigJSON       []byte
+	buildEnvContent        []byte
+	dockerfile             *deploy.Dockerfile
+	configFile             string // --config, relative to the project directory; empty means blaxel.toml
+	// uploadMetadata is the object metadata the presigned URL was signed for.
+	// Push and source-building deploys set it explicitly; uploads that do not
+	// start a build, such as volume templates, leave it empty.
+	uploadMetadata  map[string]string
+	timeout         time.Duration
+	timeoutExplicit bool
+	skipBuild       bool
+	wait            bool // bl deploy --wait; everything that differs from a plain submission is gated on it
+	observations    []deployObservation
+	nextType        string
+	nextName        string
+}
+
+// buildLabels turns blaxel.toml's [build] section into resource labels.
+//
+// They travel as labels because the control plane needs them before the build
+// environment exists — too early for anything to have read blaxel.toml. That is
+// what separates them from [build] slim, which is read inside that environment
+// and can stay in the manifest.
+//
+// Nothing is clamped: the platform enforces the workspace's quotas, and its
+// refusal names the plan. A client-side limit would only duplicate the numbers
+// and replace a precise message with a guess.
+func buildLabels(build *core.BuildConfig) map[string]string {
+	out := map[string]string{}
+	if build == nil {
+		return out
+	}
+	// Distinct from the CLI's --experimental, which marks the deployed resource.
+	// This one selects the builder, and only opts in: a project that does not ask
+	// keeps whatever the platform rolls out, so removing the line never pins it
+	// back to the old one.
+	if build.Experimental {
+		out["x-blaxel-builder"] = "sandbox"
+	}
+	if build.MemoryMb != nil {
+		out["x-blaxel-build-memory"] = strconv.Itoa(*build.MemoryMb)
+	}
+	// Preserve zero: it explicitly requests memory-backed scratch instead of
+	// inheriting the platform default.
+	if build.VolumeMb != nil {
+		out["x-blaxel-build-volume"] = strconv.Itoa(*build.VolumeMb)
+	}
+	if build.Region != "" {
+		out["x-blaxel-build-region"] = build.Region
+	}
+	if build.CacheDrive != "" {
+		out["x-blaxel-build-cache"] = build.CacheDrive
+	}
+	return out
+}
+
+func deployBuildsSource(config core.Config, skipBuild bool) bool {
+	return config.Image == "" && !skipBuild && !core.IsVolumeTemplate(config.Type)
+}
+
+// deployBuildLabels returns build settings only when deploy will build source.
+// A pre-built image, --skip-build, and volume-template uploads do not start a
+// build, so persisting build-only labels on those resources would be misleading.
+func deployBuildLabels(config core.Config, skipBuild bool) map[string]string {
+	if !deployBuildsSource(config, skipBuild) {
+		return nil
+	}
+	return buildLabels(config.Build)
+}
+
+const maxBuildUploadLabelValue = 64
+
+// deployUploadMetadata mirrors the control plane's build-label filter over the
+// final generated resource labels. Reading the final labels keeps legacy manual
+// labels, CLI-owned labels, and [build] settings identical on both sides of the
+// signed upload.
+func deployUploadMetadata(result core.Result, config core.Config, skipBuild bool) map[string]string {
+	if !deployBuildsSource(config, skipBuild) {
+		return nil
+	}
+	metadata, ok := result.Metadata.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	labels, ok := metadata["labels"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+
+	out := map[string]string{}
+	for _, name := range [...]string{
+		"x-blaxel-builder",
+		"x-blaxel-experimental",
+		"x-blaxel-build-memory",
+		"x-blaxel-build-volume",
+		"x-blaxel-build-region",
+		"x-blaxel-build-cache",
+	} {
+		value, ok := labels[name].(string)
+		if !ok || value == "" || len(value) > maxBuildUploadLabelValue {
+			continue
+		}
+		out[name] = value
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (d *Deployment) Generate(skipBuild bool) error {
+	d.skipBuild = skipBuild
 	if d.name == "" {
-		split := strings.Split(filepath.Join(d.cwd, d.folder), "/")
-		d.name = split[len(split)-1]
+		d.name = filepath.Base(filepath.Join(d.cwd, d.folder))
 	}
 
 	// Slugify the name to ensure it's URL-safe
@@ -249,23 +560,33 @@ func (d *Deployment) Generate(skipBuild bool) error {
 		return fmt.Errorf("failed to seed cache: %w", err)
 	}
 
-	// Generate the blaxel deployment yaml
-	d.blaxelDeployments = []core.Result{d.GenerateDeployment(skipBuild)}
+	config := core.GetConfig()
+	// Generate the blaxel deployment yaml and retain the exact metadata the
+	// control plane will sign for a source build.
+	deployment := d.GenerateDeployment(skipBuild)
+	d.blaxelDeployments = []core.Result{deployment}
+	d.WithUploadMetadata(deployUploadMetadata(deployment, config, skipBuild))
 
 	// Volume-template needs archive even without build (for file upload)
-	config := core.GetConfig()
-	if !skipBuild || core.IsVolumeTemplate(config.Type) {
+	// Skip archive creation when a pre-built image is specified in blaxel.toml
+	if config.Image == "" && (!skipBuild || core.IsVolumeTemplate(config.Type)) {
 		// Create archive (tar for volume-template, zip for others)
 		if core.IsVolumeTemplate(config.Type) {
 			// For interactive mode, skip compression here - it will be done during deployment
 			// to show progress to the user
 			if !core.IsInteractiveMode() {
-				fmt.Println("Compressing volume template files...")
+				outputFmt := core.GetOutputFormat()
+				isStructured := outputFmt == "json" || outputFmt == "yaml"
+				if !isStructured {
+					fmt.Println("Compressing volume template files...")
+				}
 				err = d.Tar()
 				if err != nil {
 					return fmt.Errorf("failed to tar file: %w", err)
 				}
-				fmt.Println("Compression completed")
+				if !isStructured {
+					fmt.Println("Compression completed")
+				}
 			}
 		} else {
 			err = d.Zip()
@@ -280,8 +601,8 @@ func (d *Deployment) Generate(skipBuild bool) error {
 
 // handleConfigWarning displays a warning and asks for confirmation in interactive mode
 func handleConfigWarning(warning string, noTTY bool) {
-	// Print the warning
-	fmt.Println(warning)
+	// Route warning to stderr so it never pollutes structured JSON/YAML output
+	fmt.Fprintln(os.Stderr, warning)
 
 	// In non-interactive mode, just show warning and continue
 	if noTTY {
@@ -298,7 +619,7 @@ func handleConfigWarning(warning string, noTTY bool) {
 		go func() {
 			fmt.Print("\nDo you want to proceed anyway? (y/N, or press Ctrl+C or 'q' to quit): ")
 			var response string
-			fmt.Scanln(&response)
+			_, _ = fmt.Scanln(&response)
 			responseChan <- response
 		}()
 
@@ -330,10 +651,34 @@ func handleConfigWarning(warning string, noTTY bool) {
 // validateDeploymentConfig checks if the project has proper configuration for deployment
 // Returns a warning message if configuration is missing, empty string if all is good
 func (d *Deployment) validateDeploymentConfig(config core.Config) string {
-	projectDir := filepath.Join(d.cwd, d.folder)
+	path := filepath.Join(d.cwd, d.folder, "Dockerfile")
+	if d.dockerfile != nil {
+		path = d.dockerfile.Path
+	}
+	warning := validateBuildConfig(d.cwd, d.folder, config, path)
+	if d.configFile != "" {
+		// The hints say where to add settings: name the file that is actually read.
+		warning = strings.ReplaceAll(warning, "blaxel.toml", d.configFile)
+	}
+	return warning
+}
+
+// ValidateBuildConfig checks if the project has proper configuration for building
+// with its default Dockerfile; deploy and push use validateBuildConfig with the selected one.
+// Returns a warning message if configuration is missing, empty string if all is good.
+func ValidateBuildConfig(cwd, folder string, config core.Config) string {
+	return validateBuildConfig(cwd, folder, config, filepath.Join(cwd, folder, "Dockerfile"))
+}
+
+func validateBuildConfig(cwd, folder string, config core.Config, dockerfilePath string) string {
+	// Skip validation for volume templates - they don't need language detection, Dockerfile, or entrypoint
+	if core.IsVolumeTemplate(config.Type) {
+		return ""
+	}
+
+	projectDir := filepath.Join(cwd, folder)
 
 	// Check for Dockerfile
-	dockerfilePath := filepath.Join(projectDir, "Dockerfile")
 	hasDockerfile := false
 	if _, err := os.Stat(dockerfilePath); err == nil {
 		hasDockerfile = true
@@ -348,7 +693,7 @@ func (d *Deployment) validateDeploymentConfig(config core.Config) string {
 			warningMsg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
 
 			codeColor := color.New(color.FgCyan)
-			warningMsg.WriteString(fmt.Sprintf("Sandbox deployments require a %s.\n\n", codeColor.Sprint("Dockerfile")))
+			fmt.Fprintf(&warningMsg, "Sandbox deployments require a %s.\n\n", codeColor.Sprint("Dockerfile"))
 			warningMsg.WriteString("Quick sample Dockerfile:\n\n")
 			warningMsg.WriteString(codeColor.Sprint("FROM debian:bookworm-slim\n\n"))
 			warningMsg.WriteString(codeColor.Sprint("WORKDIR /app\n\n"))
@@ -359,25 +704,19 @@ func (d *Deployment) validateDeploymentConfig(config core.Config) string {
 			return warningMsg.String()
 		}
 
-		// Dockerfile exists, check if it contains sandbox-api
+		// Dockerfile exists, check if sandbox-api binary is available in the image.
 		dockerfileContent, err := os.ReadFile(dockerfilePath)
 		if err == nil {
-			content := string(dockerfileContent)
-			hasSandboxAPI := strings.Contains(content, "sandbox-api")
-			hasBlaxelSandboxImage := strings.Contains(content, "ghcr.io/blaxel-ai/sandbox-")
-
-			if !hasSandboxAPI && !hasBlaxelSandboxImage {
-				// Dockerfile exists but doesn't have sandbox-api
+			if !dockerfileProvidesSandboxAPI(string(dockerfileContent)) {
 				var warningMsg strings.Builder
 				warningMsg.WriteString("⚠️  Sandbox Configuration Warning\n")
 				warningMsg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
 
 				codeColor := color.New(color.FgCyan)
-				warningMsg.WriteString(fmt.Sprintf("Dockerfile found, but it doesn't contain %s or reference %s.\n\n",
-					codeColor.Sprint("sandbox-api"), codeColor.Sprint("any sandbox image from blaxel")))
-				warningMsg.WriteString("Your Dockerfile should come from a sandbox image or at least include sandbox-api:\n\n")
+				fmt.Fprintf(&warningMsg, "Dockerfile found, but %s binary is not available in the image.\n\n",
+					codeColor.Sprint("sandbox-api"))
+				warningMsg.WriteString("Your Dockerfile should either use a Blaxel sandbox base image or copy the binary:\n\n")
 				warningMsg.WriteString(codeColor.Sprint("COPY --from=ghcr.io/blaxel-ai/sandbox:latest /sandbox-api /usr/local/bin/sandbox-api\n\n"))
-				warningMsg.WriteString(codeColor.Sprint("ENTRYPOINT [\"/usr/local/bin/sandbox-api\"]\n\n"))
 				warningMsg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
 				return warningMsg.String()
@@ -387,7 +726,7 @@ func (d *Deployment) validateDeploymentConfig(config core.Config) string {
 	}
 
 	// Check for language-specific files
-	language := core.ModuleLanguage(d.folder)
+	language := core.ModuleLanguage(folder)
 	hasLanguage := language != ""
 	hasEntrypoint := true
 
@@ -416,26 +755,26 @@ func (d *Deployment) validateDeploymentConfig(config core.Config) string {
 	languageColor := color.New(color.FgGreen)
 
 	if !hasLanguage {
-		warningMsg.WriteString(fmt.Sprintf("No language detected. Missing %s or language files.\n\n", codeColor.Sprint("Dockerfile")))
-		warningMsg.WriteString(fmt.Sprintf("To fix: Add a %s OR auto-detect language files:\n", codeColor.Sprint("Dockerfile")))
-		warningMsg.WriteString(fmt.Sprintf("  • %s or %s (Python)\n", codeColor.Sprint("pyproject.toml"), codeColor.Sprint("requirements.txt")))
-		warningMsg.WriteString(fmt.Sprintf("  • %s (TypeScript/Node)\n", codeColor.Sprint("package.json")))
-		warningMsg.WriteString(fmt.Sprintf("  • %s (Go)\n\n", codeColor.Sprint("go.mod")))
+		fmt.Fprintf(&warningMsg, "No language detected. Missing %s or language files.\n\n", codeColor.Sprint("Dockerfile"))
+		fmt.Fprintf(&warningMsg, "To fix: Add a %s OR auto-detect language files:\n", codeColor.Sprint("Dockerfile"))
+		fmt.Fprintf(&warningMsg, "  • %s or %s (Python)\n", codeColor.Sprint("pyproject.toml"), codeColor.Sprint("requirements.txt"))
+		fmt.Fprintf(&warningMsg, "  • %s (TypeScript/Node)\n", codeColor.Sprint("package.json"))
+		fmt.Fprintf(&warningMsg, "  • %s (Go)\n\n", codeColor.Sprint("go.mod"))
 	} else {
-		warningMsg.WriteString(fmt.Sprintf("Detected %s project, but missing entrypoint.\n\n", languageColor.Sprint(language)))
+		fmt.Fprintf(&warningMsg, "Detected %s project, but missing entrypoint.\n\n", languageColor.Sprint(language))
 		warningMsg.WriteString("To fix:\n")
 		entrypointSection := fmt.Sprintf("  • Set entrypoint in %s by adding the following section:\n\n%s\n\n", codeColor.Sprint("blaxel.toml"), codeColor.Sprint("[entrypoint]\nprod = \"your-command\""))
 		switch language {
 		case "python":
 			pythonFiles := codeColor.Sprint("main.py, app.py, api.py, src/main.py, src/app.py, src/api.py, app/main.py, app/app.py, app/api.py")
-			warningMsg.WriteString(fmt.Sprintf("  • Add automatic entrypoint %s OR\n", pythonFiles))
+			fmt.Fprintf(&warningMsg, "  • Add automatic entrypoint %s OR\n", pythonFiles)
 			warningMsg.WriteString(entrypointSection)
 		case "go":
-			goFiles := codeColor.Sprint("main.go, src/main.go, cmd/main.go")
-			warningMsg.WriteString(fmt.Sprintf("  • Add automatic entrypoint %s OR\n", goFiles))
+			goFiles := codeColor.Sprint("main.go, src/main.go, cmd/main.go, cmd/<name>/main.go")
+			fmt.Fprintf(&warningMsg, "  • Add automatic entrypoint %s OR\n", goFiles)
 			warningMsg.WriteString(entrypointSection)
 		case "typescript":
-			warningMsg.WriteString(fmt.Sprintf("  • Add start script in %s OR\n", codeColor.Sprint("package.json")))
+			fmt.Fprintf(&warningMsg, "  • Add start script in %s OR\n", codeColor.Sprint("package.json"))
 			warningMsg.WriteString(entrypointSection)
 		}
 	}
@@ -445,6 +784,68 @@ func (d *Deployment) validateDeploymentConfig(config core.Config) string {
 	warningMsg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
 	return warningMsg.String()
+}
+
+// dockerfileProvidesSandboxAPI reports whether a sandbox Dockerfile makes the
+// sandbox-api binary available in the final image. Valid patterns:
+//  1. The final stage builds on a Blaxel sandbox base image:
+//     FROM ghcr.io/blaxel-ai/sandbox
+//  2. A copy of the binary, directly from the image or via a named or indexed
+//     build stage based on it:
+//     FROM ghcr.io/blaxel-ai/sandbox:latest AS blaxel-sandbox
+//     COPY --from=blaxel-sandbox /sandbox-api /usr/local/bin/sandbox-api
+//
+// FROM flags such as --platform are ignored.
+func dockerfileProvidesSandboxAPI(content string) bool {
+	const sandboxImage = "ghcr.io/blaxel-ai/sandbox"
+	sandboxStageNames := map[string]bool{}
+	var stageIsSandbox []bool
+	for line := range strings.Lines(content) {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		switch strings.ToUpper(fields[0]) {
+		case "FROM":
+			image := ""
+			alias := ""
+			for i := 1; i < len(fields); i++ {
+				field := fields[i]
+				if strings.HasPrefix(field, "--") {
+					continue // FROM flags such as --platform
+				}
+				if image == "" {
+					image = field
+				} else if strings.EqualFold(field, "AS") && i+1 < len(fields) {
+					alias = fields[i+1]
+					break
+				}
+			}
+			// A stage is sandbox-based when it builds on the image itself or
+			// on an earlier sandbox-based stage. Stage names are case-insensitive.
+			isSandbox := strings.Contains(image, sandboxImage) ||
+				sandboxStageNames[strings.ToLower(image)]
+			stageIsSandbox = append(stageIsSandbox, isSandbox)
+			if isSandbox && alias != "" {
+				sandboxStageNames[strings.ToLower(alias)] = true
+			}
+		case "COPY":
+			for _, field := range fields[1:] {
+				ref, ok := strings.CutPrefix(field, "--from=")
+				if !ok {
+					continue
+				}
+				if strings.Contains(ref, sandboxImage) || sandboxStageNames[strings.ToLower(ref)] {
+					return true
+				}
+				if index, err := strconv.Atoi(ref); err == nil &&
+					index >= 0 && index < len(stageIsSandbox) && stageIsSandbox[index] {
+					return true
+				}
+			}
+		}
+	}
+	return len(stageIsSandbox) > 0 && stageIsSandbox[len(stageIsSandbox)-1]
 }
 
 func (d *Deployment) GenerateDeployment(skipBuild bool) core.Result {
@@ -457,13 +858,33 @@ func (d *Deployment) GenerateDeployment(skipBuild bool) core.Result {
 		runtime = *config.Runtime
 	}
 
+	// Convert human-readable timeout values (e.g., "1h", "30m") to seconds
+	if err := core.ConvertRuntimeTimeouts(runtime); err != nil {
+		core.PrintError("Deployment", err)
+		core.ExitWithError(err)
+	}
+
+	// Convert human-readable timeout values in triggers
+	if err := core.ConvertTriggersTimeouts(config.Triggers); err != nil {
+		core.PrintError("Deployment", err)
+		core.ExitWithError(err)
+	}
+
 	runtime["envs"] = core.GetUniqueEnvs()
 	if config.Type == "function" {
 		runtime["type"] = "mcp"
 	}
 
-	// Skip image resolution for volume-template as it doesn't use runtime/image
-	if skipBuild && !core.IsVolumeTemplate(config.Type) {
+	if config.Image != "" {
+		runtime["image"] = config.Image
+		if d.dockerConfigJSON != nil {
+			runtime["dockerConfig"] = string(d.dockerConfigJSON)
+		}
+		if skipBuild {
+			runtime["skipBuild"] = "true"
+		}
+	} else if skipBuild && !core.IsVolumeTemplate(config.Type) {
+		// Skip image resolution for volume-template as it doesn't use runtime/image
 		resource, err := getResource(config.Type, d.name)
 		if err != nil {
 			core.PrintError("Deployment", err)
@@ -471,14 +892,26 @@ func (d *Deployment) GenerateDeployment(skipBuild bool) core.Result {
 		}
 
 		if spec, ok := resource["spec"].(map[string]interface{}); ok {
-			if rt, ok := spec["runtime"].(map[string]interface{}); ok {
+			imageFound := false
+			if config.Type == "application" {
+				if revisions, ok := spec["revisions"].([]interface{}); ok && len(revisions) > 0 {
+					if revision, ok := revisions[0].(map[string]interface{}); ok {
+						if image, ok := revision["image"].(string); ok && image != "" {
+							runtime["image"] = image
+							imageFound = true
+						}
+					}
+				}
+			} else if rt, ok := spec["runtime"].(map[string]interface{}); ok {
 				if image, ok := rt["image"].(string); ok && image != "" {
 					runtime["image"] = image
-				} else {
-					err := fmt.Errorf("no image found for %s. please deploy with a build first", d.name)
-					core.PrintError("Deployment", err)
-					core.ExitWithError(err)
+					imageFound = true
 				}
+			}
+			if !imageFound {
+				err := fmt.Errorf("no image found for %s. please deploy with a build first", d.name)
+				core.PrintError("Deployment", err)
+				core.ExitWithError(err)
 			}
 		}
 	}
@@ -490,17 +923,35 @@ func (d *Deployment) GenerateDeployment(skipBuild bool) core.Result {
 			"runtime":  runtime,
 			"triggers": config.Triggers,
 		}
+		if config.Region != "" {
+			Spec["region"] = config.Region
+		}
 	case "agent":
 		Kind = "Agent"
 		Spec = map[string]interface{}{
 			"runtime":  runtime,
 			"triggers": config.Triggers,
 		}
+		if config.Region != "" {
+			Spec["region"] = config.Region
+		}
+		if config.Volumes != nil {
+			Spec["volumes"] = *config.Volumes
+		}
 	case "job":
 		Kind = "Job"
 		Spec = map[string]interface{}{
 			"runtime":  runtime,
 			"triggers": config.Triggers,
+		}
+		if config.Region != "" {
+			Spec["region"] = config.Region
+		}
+		if config.Volumes != nil {
+			Spec["volumes"] = *config.Volumes
+		}
+		if config.GithubRunner != nil {
+			Spec["githubRunner"] = *config.GithubRunner
 		}
 	case "sandbox":
 		Kind = "Sandbox"
@@ -514,6 +965,30 @@ func (d *Deployment) GenerateDeployment(skipBuild bool) core.Result {
 		if config.Volumes != nil {
 			Spec["volumes"] = *config.Volumes
 		}
+	case "application":
+		Kind = "Application"
+		revision := map[string]interface{}{}
+		if envs, ok := runtime["envs"]; ok {
+			revision["envs"] = envs
+		}
+		if image, ok := runtime["image"]; ok {
+			revision["image"] = image
+		}
+		if config.Memory > 0 {
+			revision["memory"] = config.Memory
+		} else {
+			revision["memory"] = 2048
+		}
+		Spec = map[string]interface{}{
+			"enabled":   true,
+			"revisions": []interface{}{revision},
+		}
+		if config.Region != "" {
+			Spec["region"] = config.Region
+		}
+		if config.Port > 0 {
+			Spec["port"] = config.Port
+		}
 	case "volume-template", "volumetemplate", "vt":
 		Kind = "VolumeTemplate"
 		Spec = map[string]interface{}{}
@@ -524,10 +999,24 @@ func (d *Deployment) GenerateDeployment(skipBuild bool) core.Result {
 	if len(config.Policies) > 0 {
 		Spec["policies"] = config.Policies
 	}
+	if config.Public != nil {
+		Spec["public"] = *config.Public
+	}
 	labels := map[string]interface{}{}
-	// Volume-template needs upload even without build
-	if !skipBuild || core.IsVolumeTemplate(config.Type) {
+	// Declared labels first: the CLI's own are set below and must win, but
+	// anything the user asked for has to survive the deploy. Without this the
+	// map is rebuilt from scratch on every deploy and every other label is lost.
+	for name, value := range config.Labels {
+		labels[name] = value
+	}
+	for name, value := range deployBuildLabels(config, skipBuild) {
+		labels[name] = value
+	}
+	if config.Image == "" && (!skipBuild || core.IsVolumeTemplate(config.Type)) {
 		labels["x-blaxel-auto-generated"] = "true"
+	}
+	if d.experimental {
+		labels["x-blaxel-experimental"] = "true"
 	}
 	return core.Result{
 		ApiVersion: "blaxel.ai/v1alpha1",
@@ -540,73 +1029,72 @@ func (d *Deployment) GenerateDeployment(skipBuild bool) core.Result {
 	}
 }
 
+// deployedStatusIsFinal reports whether a DEPLOYED status ends the wait. When
+// the CLI triggered a build, the resource is only done once the rollout that
+// reached DEPLOYED is a revision that did not exist before the apply: the
+// previous deployment's DEPLOYED, or a previous rollout still in flight when
+// the apply happened, must not end the wait. When revisions are not
+// available (baseline unreadable or events without revision), the wait falls
+// back to having observed the rollout (BUILDING or DEPLOYING) since the apply;
+// either counts because a build served from the cache leaves BUILDING within
+// seconds, so a 3s poll may only see DEPLOYING.
+func deployedStatusIsFinal(autoGenerated bool, sawRolloutStatus bool, baseline rolloutBaseline, deployedRevision string) bool {
+	if !autoGenerated {
+		return true
+	}
+	if baseline.known && deployedRevision != "" {
+		return !baseline.includes(deployedRevision)
+	}
+	return sawRolloutStatus
+}
+
 func getResource(resourceType, name string) (map[string]interface{}, error) {
 	ctx := context.Background()
 	client := core.GetClient()
 
-	var body []byte
-	var statusCode int
+	var result interface{}
 	var err error
 
 	switch resourceType {
 	case "agent":
-		resp, errGet := client.GetAgentWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.Agents.Get(ctx, name, blaxel.AgentGetParams{})
 	case "function":
-		resp, errGet := client.GetFunctionWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.Functions.Get(ctx, name, blaxel.FunctionGetParams{})
 	case "job":
-		resp, errGet := client.GetJobWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.Jobs.Get(ctx, name, blaxel.JobGetParams{})
 	case "sandbox":
-		resp, errGet := client.GetSandboxWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.Sandboxes.Get(ctx, name, blaxel.SandboxGetParams{})
+	case "application":
+		result, err = client.Applications.Get(ctx, name)
 	case "volume-template", "volumetemplate", "vt":
-		resp, errGet := client.GetVolumeTemplateWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.VolumeTemplates.Get(ctx, name)
 	default:
-		return nil, fmt.Errorf("unknown resource type: %s", resourceType)
+		return nil, core.MarkExpectedError(
+			fmt.Errorf("unknown resource type: %s", resourceType),
+			core.CLIErrorValidation,
+		)
 	}
 
+	if err != nil {
+		// Check if it's a not found error
+		var apiErr *blaxel.Error
+		if isBlaxelErrorDeploy(err, &apiErr) && apiErr.StatusCode == 404 {
+			return nil, core.MarkExpectedError(
+				fmt.Errorf("%s %s not found. please deploy with a build first", resourceType, name),
+				core.CLIErrorNotFound,
+			)
+		}
+		return nil, err
+	}
+
+	// Convert result to map
+	jsonData, err := json.Marshal(result)
 	if err != nil {
 		return nil, err
 	}
 
-	if statusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("%s %s not found. please deploy with a build first", resourceType, name)
-	}
-
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("error getting %s %s: %d", resourceType, name, statusCode)
-	}
-
 	var resource map[string]interface{}
-	if err := json.Unmarshal(body, &resource); err != nil {
+	if err := json.Unmarshal(jsonData, &resource); err != nil {
 		return nil, err
 	}
 
@@ -614,83 +1102,471 @@ func getResource(resourceType, name string) (map[string]interface{}, error) {
 }
 
 func getResourceStatus(resourceType, name string) (string, error) {
-	ctx := context.Background()
+	status, _, err := getResourceStatusDetails(resourceType, name)
+	return status, err
+}
+
+func getResourceStatusDetails(resourceType, name string) (string, string, error) {
+	rollout, err := getResourceRollout(resourceType, name)
+	return rollout.Status, rollout.Message, err
+}
+
+// resourceRollout is the deployment state of a resource as seen by the API.
+type resourceRollout struct {
+	Status  string
+	Message string
+	Events  json.RawMessage
+	// LatestRevision is the revision of the most recent event that carries one,
+	// i.e. the rollout the resource is currently on, finished or not.
+	LatestRevision string
+	// DeployedRevision is the revision of the most recent DEPLOYED event.
+	DeployedRevision string
+}
+
+// rolloutBaseline is the state a resource was in before this deploy was
+// applied: the revision it was rolling out or last rolled out, and the
+// revision last reported DEPLOYED (they differ while a rollout is in flight).
+// known is false when the resource could not be read at that point.
+type rolloutBaseline struct {
+	revision         string
+	deployedRevision string
+	known            bool
+}
+
+// includes reports whether revision already existed before the apply.
+func (b rolloutBaseline) includes(revision string) bool {
+	return revision == b.revision || revision == b.deployedRevision
+}
+
+func readRolloutBaseline(resourceType, name string) rolloutBaseline {
+	rollout, err := getResourceRollout(resourceType, name)
+	if err != nil {
+		return rolloutBaseline{}
+	}
+	return rolloutBaseline{
+		revision:         rollout.LatestRevision,
+		deployedRevision: rollout.DeployedRevision,
+		known:            true,
+	}
+}
+
+// eventRevisions returns the revision of the newest event carrying one and the
+// revision of the newest DEPLOYED event, ordered by event time.
+func eventRevisions(raw json.RawMessage) (latest, deployed string) {
+	var events []struct {
+		Status   string `json:"status"`
+		Time     string `json:"time"`
+		Revision string `json:"revision"`
+	}
+	if json.Unmarshal(raw, &events) != nil {
+		return "", ""
+	}
+	var latestTime, deployedTime time.Time
+	for _, event := range events {
+		if event.Revision == "" {
+			continue
+		}
+		timestamp, err := time.Parse(time.RFC3339Nano, event.Time)
+		if err != nil {
+			return "", ""
+		}
+		if latest == "" || !timestamp.Before(latestTime) {
+			latest, latestTime = event.Revision, timestamp
+		}
+		if strings.EqualFold(event.Status, "DEPLOYED") && (deployed == "" || !timestamp.Before(deployedTime)) {
+			deployed, deployedTime = event.Revision, timestamp
+		}
+	}
+	return latest, deployed
+}
+
+func getResourceRollout(resourceType, name string) (resourceRollout, error) {
+	return getResourceRolloutContext(context.Background(), resourceType, name)
+}
+
+func getResourceRolloutContext(ctx context.Context, resourceType, name string) (resourceRollout, error) {
 	client := core.GetClient()
 
-	var body []byte
-	var statusCode int
+	var result interface{}
 	var err error
 
 	switch resourceType {
 	case "agent":
-		resp, errGet := client.GetAgentWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.Agents.Get(ctx, name, blaxel.AgentGetParams{})
 	case "function":
-		resp, errGet := client.GetFunctionWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.Functions.Get(ctx, name, blaxel.FunctionGetParams{})
 	case "job":
-		resp, errGet := client.GetJobWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.Jobs.Get(ctx, name, blaxel.JobGetParams{})
 	case "sandbox":
-		resp, errGet := client.GetSandboxWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.Sandboxes.Get(ctx, name, blaxel.SandboxGetParams{})
+	case "application":
+		result, err = client.Applications.Get(ctx, name)
 	case "volume-template", "volumetemplate", "vt":
-		resp, errGet := client.GetVolumeTemplateWithResponse(ctx, name, nil)
-		if errGet != nil {
-			err = errGet
-		} else {
-			body = resp.Body
-			statusCode = resp.StatusCode()
-		}
+		result, err = client.VolumeTemplates.Get(ctx, name)
 	default:
-		return "", fmt.Errorf("unknown resource type: %s", resourceType)
+		return resourceRollout{}, fmt.Errorf("unknown resource type: %s", resourceType)
 	}
 
 	if err != nil {
-		return "", err
+		return resourceRollout{}, err
 	}
 
-	if statusCode >= 400 {
-		return "", fmt.Errorf("error getting %s %s: %d", resourceType, name, statusCode)
+	// Convert result to map
+	jsonData, err := json.Marshal(result)
+	if err != nil {
+		return resourceRollout{}, err
 	}
 
-	var resource map[string]interface{}
-	if err := json.Unmarshal(body, &resource); err != nil {
-		return "", err
+	var resource struct {
+		Status string          `json:"status"`
+		Events json.RawMessage `json:"events"`
+	}
+	if err := json.Unmarshal(jsonData, &resource); err != nil {
+		return resourceRollout{}, err
+	}
+	rollout := resourceRollout{Status: "UNKNOWN", Events: resource.Events}
+	rollout.LatestRevision, rollout.DeployedRevision = eventRevisions(resource.Events)
+	if resource.Status != "" {
+		rollout.Status = resource.Status
+		if resource.Status == "FAILED" {
+			rollout.Message = latestFailureMessage(resource.Events, "")
+		}
+	}
+	return rollout, nil
+}
+
+// deployNoBuildGrace bounds how long --wait waits for the build pipeline to
+// react to an upload. Every submission that builds is answered within seconds
+// by a build event (started, failed, or an identical build reused). A variable
+// so tests can shorten it.
+var deployNoBuildGrace = 3 * time.Minute
+
+// deployFinalGrace bounds how long --wait holds a DEPLOYED resource for the
+// platform's final "deployment.succeeded" event, which came 5 to 115 seconds
+// after it in practice. A variable so tests can shorten it.
+var deployFinalGrace = time.Minute
+
+// deployObservation is local to this invocation, not the resource's history.
+type deployObservation struct {
+	kind, name    string
+	autoGenerated bool
+	baseline      rolloutBaseline
+	// baselineEvents are the events the resource had before the apply, or nil
+	// when unreadable; any other event is new.
+	baselineEvents map[deploy.Event]struct{}
+	initialStatus  string
+	started        time.Time
+	rollout        resourceRollout
+	sawRollout     bool
+	done           bool
+	err            error
+	diagnostics    *deploy.Diagnostics
+	// reusedAt is set when the platform answered this submission by reusing an
+	// identical image build, in which case no new revision follows.
+	reusedAt time.Time
+	// noBuild is set when no build event followed the upload in time.
+	noBuild bool
+	// notice is a clear, successful, non-default outcome worth reporting.
+	notice string
+	// settleBy is when to stop holding a DEPLOYED resource for the final event.
+	settleBy time.Time
+}
+
+func needsDeployMonitoring(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "agent", "function", "job", "sandbox", "application":
+		return true
+	}
+	return false
+}
+
+// applyNonInteractive submits the deployment. Without wait it returns once the
+// code is submitted, exactly as a plain `bl deploy --yes` always has. With wait
+// it also follows this submission's build and rollout to a verdict.
+func (d *Deployment) applyNonInteractive(wait bool) error {
+	d.wait = wait
+	if !wait {
+		return d.Apply()
 	}
 
-	// Extract status from the resource
-	if status, ok := resource["status"].(string); ok {
-		return status, nil
+	for _, manifest := range d.blaxelDeployments {
+		kind := strings.ToLower(manifest.Kind)
+		metadata, _ := manifest.Metadata.(map[string]interface{})
+		name, _ := metadata["name"].(string)
+		if !needsDeployMonitoring(kind) || name == "" {
+			continue
+		}
+		observation := deployObservation{kind: kind, name: name}
+		if labels, ok := metadata["labels"].(map[string]interface{}); ok {
+			observation.autoGenerated = labels["x-blaxel-auto-generated"] == "true" || labels["x-blaxel-auto-generated"] == true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rollout, err := getResourceRolloutContext(ctx, kind, name)
+		cancel()
+		if err == nil {
+			observation.initialStatus = rollout.Status
+			observation.baseline = rolloutBaseline{revision: rollout.LatestRevision, deployedRevision: rollout.DeployedRevision, known: true}
+			var events []deploy.Event
+			if json.Unmarshal(rollout.Events, &events) == nil {
+				observation.baselineEvents = make(map[deploy.Event]struct{}, len(events))
+				for _, e := range events {
+					observation.baselineEvents[e] = struct{}{}
+				}
+			}
+		}
+		// Capture time immediately before applying, after the baseline read.
+		observation.started = time.Now()
+		d.observations = append(d.observations, observation)
+	}
+	if err := d.Apply(); err != nil {
+		d.observations = nil // nothing to wait for: report a plain submission error
+		return err
 	}
 
-	return "UNKNOWN", nil
+	timeout := d.timeout
+	if timeout <= 0 {
+		timeout = time.Hour
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return d.waitForRollouts(ctx, 3*time.Second)
+}
+
+// Poll all resources under one monitoring deadline. API calls inherit it, so a
+// slow read cannot silently extend --timeout. Upload/apply retain their existing
+// behavior; as in the TUI, --timeout covers build and rollout monitoring.
+func (d *Deployment) waitForRollouts(ctx context.Context, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	waitStart := time.Now()
+	for {
+		pending := false
+		for i := range d.observations {
+			o := &d.observations[i]
+			if o.done {
+				continue
+			}
+			if ctx.Err() != nil {
+				o.done = true
+				o.err = core.MarkExpectedError(fmt.Errorf("deployment timed out waiting for %s/%s", o.kind, o.name), core.CLIErrorOperational)
+				o.diagnostics = d.failureDiagnostics(*o, "DEPLOY_TIMEOUT")
+				continue
+			}
+			rollout, err := getResourceRolloutContext(ctx, o.kind, o.name)
+			if err == nil {
+				o.rollout = rollout
+				o.observeReusedBuild()
+				switch rollout.Status {
+				case "BUILDING", "DEPLOYING":
+					o.sawRollout = true
+				case "DEPLOYED":
+					if !o.reusedAt.IsZero() {
+						o.done = o.deployedSinceReuse()
+					} else {
+						o.done = deployedStatusIsFinal(o.autoGenerated, o.sawRollout, o.baseline, rollout.DeployedRevision)
+					}
+					// DEPLOYED is reported once one cluster is ready. The rollout is
+					// finished at the platform's "deployment.succeeded" event, and an
+					// update submitted before it can be silently dropped, so hold for
+					// it, but not for long.
+					if o.done && o.rolloutInProgress() {
+						if o.settleBy.IsZero() {
+							o.settleBy = time.Now().Add(deployFinalGrace)
+						}
+						o.done = time.Now().After(o.settleBy)
+					}
+					if o.done {
+						o.notice = o.reusedNotice()
+					}
+				case "FAILED":
+					if o.failureIsCurrent() {
+						o.done = true
+						o.diagnostics = d.failureDiagnostics(*o, "")
+						o.err = core.MarkExpectedError(failureError("resource deployment failed", o.diagnostics.Cause), core.CLIErrorOperational)
+					}
+				case "DEACTIVATED", "DEACTIVATING", "DELETING":
+					o.done = true
+					o.err = core.MarkExpectedError(fmt.Errorf("resource is being deactivated or deleted"), core.CLIErrorOperational)
+					o.diagnostics = d.failureDiagnostics(*o, "ROLLOUT_FAILED")
+				}
+				if !o.done && o.buildNotPickedUp(time.Since(waitStart)) {
+					o.done, o.noBuild = true, true
+					o.err = core.MarkExpectedError(fmt.Errorf("no build started for %s/%s after the upload", o.kind, o.name), core.CLIErrorOperational)
+					o.diagnostics = d.failureDiagnostics(*o, "DEPLOY_TIMEOUT")
+				}
+			}
+			pending = pending || !o.done
+		}
+		if !pending {
+			for _, o := range d.observations {
+				if o.err != nil {
+					return o.err
+				}
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			// Mark every pending resource with timeout, preserving its last status.
+		case <-ticker.C:
+		}
+	}
+}
+
+func (o deployObservation) failureIsCurrent() bool {
+	event, ok := deploy.LatestEvent(o.rollout.Events, "")
+	if !ok {
+		// Without usable events, retain the TUI's stale-FAILED grace period, but
+		// never borrow a cause from an older event.
+		return o.initialStatus != "FAILED" || o.sawRollout || time.Since(o.started) >= 15*time.Second
+	}
+	if !strings.EqualFold(event.Status, "failed") && !strings.HasSuffix(event.Type, ".failed") {
+		return false
+	}
+	if o.baselineEvents != nil {
+		// Events seen before the apply are old; this machine's clock is not used.
+		if _, old := o.baselineEvents[event]; old {
+			return false
+		}
+		// The platform re-applied an existing revision for this submission, so a
+		// failure of that revision is this deploy's failure.
+		if !o.reusedAt.IsZero() {
+			return true
+		}
+	} else if timestamp, err := time.Parse(time.RFC3339Nano, event.Time); err != nil || timestamp.Before(o.started) {
+		return false
+	}
+	return event.Revision == "" || !o.baseline.known || !o.baseline.includes(event.Revision)
+}
+
+// newEvents returns the events emitted since the apply, and false when they
+// cannot be told apart from older ones. Comparing events rather than clocks
+// keeps this independent of this machine's time.
+func (o deployObservation) newEvents() ([]deploy.Event, bool) {
+	var events, fresh []deploy.Event
+	if o.baselineEvents == nil || json.Unmarshal(o.rollout.Events, &events) != nil {
+		return nil, false
+	}
+	for _, e := range events {
+		if _, old := o.baselineEvents[e]; !old {
+			fresh = append(fresh, e)
+		}
+	}
+	return fresh, true
+}
+
+func isBuildEvent(e deploy.Event) bool { return strings.Contains(e.Type, ".buildimage.") }
+
+// observeReusedBuild records the platform's answer to a submission whose source
+// is identical to an earlier build: the image is reused, no build runs, and the
+// current revision is re-applied instead of a new one being created. Without a
+// readable baseline it concludes nothing and the wait falls back to the
+// revision rule and, at worst, a timeout that names this case.
+func (o *deployObservation) observeReusedBuild() {
+	events, _ := o.newEvents()
+	for _, e := range events {
+		if !o.reusedAt.IsZero() || !strings.HasSuffix(e.Type, ".buildimage.succeeded") || !strings.Contains(strings.ToLower(e.Message), "identical image") {
+			continue
+		}
+		if at, err := time.Parse(time.RFC3339Nano, e.Time); err == nil {
+			o.reusedAt = at
+		}
+	}
+}
+
+// deployedSinceReuse reports a DEPLOYED event that is new since this apply and
+// later than the reuse event, so a previous rollout's events cannot satisfy it.
+func (o deployObservation) deployedSinceReuse() bool {
+	events, _ := o.newEvents()
+	for _, e := range events {
+		if at, err := time.Parse(time.RFC3339Nano, e.Time); err == nil && strings.EqualFold(e.Status, "DEPLOYED") && at.After(o.reusedAt) {
+			return true
+		}
+	}
+	return false
+}
+
+// reusedNotice explains an unchanged redeploy. The build cache is shared across
+// the workspace, so a reused build alone proves nothing (rolling back to an
+// earlier version reuses one too, with a new revision): it is only "unchanged"
+// when the revision now deployed already existed before this apply.
+func (o deployObservation) reusedNotice() string {
+	revision := o.rollout.DeployedRevision
+	if o.reusedAt.IsZero() || !o.baseline.known || !o.baseline.includes(revision) {
+		return ""
+	}
+	return fmt.Sprintf("No new revision: the source is unchanged, so the platform reused the identical image build and re-applied revision %s of %s/%s.", revision, o.kind, o.name)
+}
+
+// rolloutInProgress reports that the newest event is a rollout step that is not
+// the final "deployment.succeeded".
+func (o deployObservation) rolloutInProgress() bool {
+	event, ok := deploy.LatestEvent(o.rollout.Events, "")
+	return ok && strings.Contains(event.Type, ".deployment.") && !strings.HasSuffix(event.Type, ".succeeded")
+}
+
+// buildNotPickedUp reports an uploaded source build that was never answered: no
+// build event has appeared since the apply. This is what the platform shows when
+// it drops an update, e.g. one submitted while the previous rollout was still in
+// flight.
+func (o deployObservation) buildNotPickedUp(waited time.Duration) bool {
+	events, ok := o.newEvents()
+	if !ok || !o.autoGenerated || !o.reusedAt.IsZero() || waited < deployNoBuildGrace {
+		return false
+	}
+	for _, e := range events {
+		if isBuildEvent(e) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Deployment) failureDiagnostics(o deployObservation, code string) *deploy.Diagnostics {
+	var noBuildWithin time.Duration
+	if o.noBuild {
+		noBuildWithin = deployNoBuildGrace
+	}
+	return deploy.FailureDiagnostics(o.kind, o.name, code, o.rollout.Events, o.started, noBuildWithin, d.redeployCommand)
+}
+
+// Only replay identity/context flags, never secrets, registry credentials, or
+// arbitrary original argv. TOML-defined identities need no redundant flags.
+func (d *Deployment) redeployCommand(workspace string) []string {
+	command := []string{"bl", "deploy", "--yes", "--wait", "-w", workspace}
+	if d.nextType != "" {
+		command = append(command, "-t", d.nextType)
+	}
+	if d.nextName != "" {
+		command = append(command, "-n", d.nextName)
+	}
+	if d.folder != "" {
+		command = append(command, "-d", d.folder)
+	}
+	return command
+}
+
+func (d *Deployment) printFailureDiagnostics() bool {
+	printed := false
+	for _, o := range d.observations {
+		if o.diagnostics == nil {
+			continue
+		}
+		printed = true
+		o.diagnostics.Print(o.kind, o.name)
+	}
+	return printed
 }
 
 func (d *Deployment) Apply() error {
+	outputFmt := core.GetOutputFormat()
+	isStructured := outputFmt == "json" || outputFmt == "yaml"
+
 	blaxelDir := filepath.Join(d.cwd, ".blaxel")
 	if _, err := os.Stat(blaxelDir); err == nil {
-		fmt.Println("Applying additional resources from .blaxel directory...")
+		if !isStructured {
+			fmt.Println("Applying additional resources from .blaxel directory...")
+		}
 		_, err = Apply(blaxelDir, WithRecursive(true))
 		if err != nil {
 			return fmt.Errorf("failed to apply .blaxel directory: %w", err)
@@ -701,30 +1577,78 @@ func (d *Deployment) Apply() error {
 		return fmt.Errorf("failed to apply deployment: %w", err)
 	}
 
+	// Check if any resources failed to apply
 	for _, result := range applyResults {
-		if result.Result.UploadURL != "" {
-			config := core.GetConfig()
-			// Print upload message for all resource types
-			resourceLabel := "code"
-			switch strings.ToLower(config.Type) {
-			case "volumetemplate":
-				resourceLabel = "volume template"
-			case "agent":
-				resourceLabel = "agent code"
-			case "function":
-				resourceLabel = "function code"
-			case "job":
-				resourceLabel = "job code"
-			case "sandbox":
-				resourceLabel = "sandbox code"
+		if result.Result.Status == "failed" {
+			errorMsg := result.Result.ErrorMsg
+			if errorMsg == "" {
+				errorMsg = "apply operation failed"
 			}
-			fmt.Printf("Uploading %s...\n", resourceLabel)
+			return fmt.Errorf("failed to apply %s/%s: %s", result.Kind, result.Name, errorMsg)
+		}
+	}
 
-			err := d.Upload(result.Result.UploadURL)
+	// Store callback secret and metadata URL from first result if present
+	if len(applyResults) > 0 {
+		if applyResults[0].Result.CallbackSecret != "" {
+			d.callbackSecret = applyResults[0].Result.CallbackSecret
+		}
+		if applyResults[0].Result.MetadataURL != "" {
+			d.metadataURL = applyResults[0].Result.MetadataURL
+		}
+	}
+
+	for _, result := range applyResults {
+		if result.Result.UploadURL == "" || core.GetConfig().Image != "" {
+			// No source build was submitted by this invocation. Use the
+			// existing non-built-resource completion semantics, rather than
+			// waiting forever for a revision that this apply won't create.
+			for i := range d.observations {
+				o := &d.observations[i]
+				if o.kind == strings.ToLower(result.Kind) && o.name == result.Name {
+					o.autoGenerated = false
+				}
+			}
+		}
+		if result.Result.UploadURL != "" && core.GetConfig().Image == "" {
+			if !isStructured {
+				config := core.GetConfig()
+				resourceLabel := "code"
+				switch strings.ToLower(config.Type) {
+				case "volumetemplate":
+					resourceLabel = "volume template"
+				case "agent":
+					resourceLabel = "agent code"
+				case "function":
+					resourceLabel = "function code"
+				case "job":
+					resourceLabel = "job code"
+				case "sandbox":
+					resourceLabel = "sandbox code"
+				case "application":
+					resourceLabel = "application code"
+				}
+				fmt.Printf("Uploading %s...\n", resourceLabel)
+			}
+
+			err := d.UploadWithRetry(result.Result.UploadURL, func() (string, error) {
+				newResults, err := ApplyResources(d.blaxelDeployments)
+				if err != nil {
+					return "", err
+				}
+				for _, r := range newResults {
+					if r.Kind == result.Kind && r.Name == result.Name && r.Result.UploadURL != "" {
+						return r.Result.UploadURL, nil
+					}
+				}
+				return "", fmt.Errorf("no upload URL returned on retry")
+			})
 			if err != nil {
 				return fmt.Errorf("failed to upload file: %w", err)
 			}
-			fmt.Println("Upload completed")
+			if !isStructured {
+				fmt.Println("Upload completed")
+			}
 		}
 	}
 
@@ -736,7 +1660,7 @@ func (d *Deployment) ApplyInteractive() error {
 	resources := make([]*deploy.Resource, 0)
 
 	// Add main deployment resources
-	for i, deployment := range d.blaxelDeployments {
+	for _, deployment := range d.blaxelDeployments {
 		metadata := deployment.Metadata.(map[string]interface{})
 		name := metadata["name"].(string)
 
@@ -754,7 +1678,6 @@ func (d *Deployment) ApplyInteractive() error {
 			Status:        deploy.StatusPending,
 			AutoGenerated: autoGenerated,
 		})
-		_ = i // unused variable fix
 	}
 
 	// Check for additional resources in .blaxel directory
@@ -813,7 +1736,10 @@ func (d *Deployment) ApplyInteractive() error {
 	// Check if any resources failed
 	for _, r := range resources {
 		if r.Status == deploy.StatusFailed {
-			return fmt.Errorf("deployment failed for %s/%s: %v", r.Kind, r.Name, r.Error)
+			if r.Error == nil {
+				return fmt.Errorf("deployment failed for %s/%s without error detail", r.Kind, r.Name)
+			}
+			return fmt.Errorf("deployment failed for %s/%s: %w", r.Kind, r.Name, r.Error)
 		}
 	}
 
@@ -913,6 +1839,7 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 
 	// Real deployment
 	model.AddBuildLog(idx, "Applying resource to platform...")
+	baseline := readRolloutBaseline(strings.ToLower(resource.Kind), resource.Name)
 	applyResults, err := ApplyResources([]core.Result{deployment})
 	if err != nil {
 		model.UpdateResource(idx, deploy.StatusFailed, "Failed to apply", err)
@@ -928,17 +1855,28 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 	}
 
 	if applyResults[0].Result.Status == "failed" {
-		errorDetails := "apply operation failed"
-		if applyResults[0].Result.ErrorMsg != "" {
-			errorDetails = applyResults[0].Result.ErrorMsg
-			model.AddBuildLog(idx, fmt.Sprintf("API Error: %s", errorDetails))
+		errorDetails := applyResults[0].Result.ErrorMsg
+		if errorDetails == "" {
+			errorDetails = "Apply failed"
 		}
-		model.UpdateResource(idx, deploy.StatusFailed, "Apply failed", fmt.Errorf("%s", errorDetails))
+		model.AddBuildLog(idx, fmt.Sprintf("API Error: %s", errorDetails))
+		model.UpdateResource(idx, deploy.StatusFailed, errorDetails, nil)
 		return
 	}
 
-	// Handle upload if there's an upload URL
-	if len(applyResults) > 0 && applyResults[0].Result.UploadURL != "" {
+	// Store callback secret from apply result if present (only available on first deployment)
+	if applyResults[0].Result.CallbackSecret != "" {
+		resource.SetCallbackSecret(applyResults[0].Result.CallbackSecret)
+		model.AddBuildLog(idx, fmt.Sprintf("Callback secret configured: %s", applyResults[0].Result.CallbackSecret))
+	}
+
+	// Store metadata URL from apply result
+	if applyResults[0].Result.MetadataURL != "" {
+		resource.SetMetadataURL(applyResults[0].Result.MetadataURL)
+	}
+
+	// Handle upload if there's an upload URL (skip for registry image deploys — no archive)
+	if len(applyResults) > 0 && applyResults[0].Result.UploadURL != "" && config.Image == "" {
 		model.UpdateResource(idx, deploy.StatusUploading, "Uploading code", nil)
 
 		// Check if resource type supports detailed upload progress
@@ -960,6 +1898,9 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 		case "sandbox":
 			needsUploadProgress = true
 			uploadLabel = "sandbox code"
+		case "application":
+			needsUploadProgress = true
+			uploadLabel = "application code"
 		}
 
 		// Set up upload progress callback for supported resources
@@ -1054,7 +1995,16 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 			model.AddBuildLog(idx, "Uploading code to registry...")
 		}
 
-		err := d.Upload(applyResults[0].Result.UploadURL)
+		err := d.UploadWithRetry(applyResults[0].Result.UploadURL, func() (string, error) {
+			newResults, applyErr := ApplyResources([]core.Result{deployment})
+			if applyErr != nil {
+				return "", applyErr
+			}
+			if len(newResults) > 0 && newResults[0].Result.UploadURL != "" {
+				return newResults[0].Result.UploadURL, nil
+			}
+			return "", fmt.Errorf("no upload URL returned on retry")
+		})
 		if err != nil {
 			model.UpdateResource(idx, deploy.StatusFailed, "Upload failed", err)
 			model.AddBuildLog(idx, fmt.Sprintf("Upload failed: %v", err))
@@ -1066,7 +2016,7 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 	// For resources that need status monitoring (agent, function, job, sandbox)
 	needsStatusMonitoring := false
 	switch strings.ToLower(resource.Kind) {
-	case "agent", "function", "job", "sandbox":
+	case "agent", "function", "job", "sandbox", "application":
 		needsStatusMonitoring = true
 	case "volumetemplate":
 		needsStatusMonitoring = false
@@ -1077,15 +2027,32 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 		time.Sleep(1000 * time.Millisecond)
 		model.AddBuildLog(idx, "Verifying deployment status...")
 
+		// Get initial status before monitoring - this helps detect stale FAILED status from previous builds
+		initialStatus, err := getResourceStatus(strings.ToLower(resource.Kind), resource.Name)
+		if err != nil {
+			// If we can't get initial status, assume it's not FAILED to avoid false positives
+			model.AddBuildLog(idx, fmt.Sprintf("Warning: Could not get initial status: %v", err))
+			initialStatus = "UNKNOWN"
+		}
+
 		// Start monitoring the resource status
 		statusTicker := time.NewTicker(3 * time.Second)
 		defer statusTicker.Stop()
-		statusTimeout := time.After(15 * time.Minute) // 15 minute timeout for deployment
+		statusTimeout := time.After(d.timeout)
+
+		// Grace period for stale FAILED status - if we don't see any status change within this time,
+		// accept that the FAILED status is real (handles case where new deployment fails immediately)
+		var staleFailedGracePeriod <-chan time.Time
+		if initialStatus == "FAILED" {
+			staleFailedGracePeriod = time.After(15 * time.Second)
+		}
+		staleGracePeriodExpired := false
 
 		var logWatcher interface{ Stop() }
 		buildLogStarted := false
-		lastStatus := ""           // Track last status to avoid duplicate logs
-		sawBuildingStatus := false // Track if we've seen BUILDING status
+		lastStatus := ""          // Track last status to avoid duplicate logs
+		sawRolloutStatus := false // Track if we've seen the new rollout (BUILDING or DEPLOYING)
+		sawStatusChange := false  // Track if status has changed from initial (new build started)
 
 		for {
 			select {
@@ -1093,13 +2060,25 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 				if logWatcher != nil {
 					logWatcher.Stop()
 				}
-				model.UpdateResource(idx, deploy.StatusFailed, "Deployment timeout", fmt.Errorf("deployment timed out after 15 minutes"))
+				model.UpdateResource(idx, deploy.StatusFailed, "Deployment timeout", core.MarkExpectedError(
+					fmt.Errorf("deployment timed out after %s", d.timeout),
+					core.CLIErrorOperational,
+				))
 				return
+			case <-staleFailedGracePeriod:
+				// Grace period expired - if status is still FAILED, accept it as real
+				staleGracePeriodExpired = true
 			case <-statusTicker.C:
-				status, err := getResourceStatus(strings.ToLower(resource.Kind), resource.Name)
+				rollout, err := getResourceRollout(strings.ToLower(resource.Kind), resource.Name)
 				if err != nil {
 					// Continue polling on temporary errors
 					continue
+				}
+				status, message := rollout.Status, rollout.Message
+
+				// Track if we've seen the status change from initial (indicates new build has started)
+				if status != initialStatus {
+					sawStatusChange = true
 				}
 
 				// Only log status changes
@@ -1112,7 +2091,7 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 						model.UpdateResource(idx, deploy.StatusUploading, "Uploading code", nil)
 						model.AddBuildLog(idx, "Status changed to: UPLOADING")
 					case "BUILDING":
-						sawBuildingStatus = true
+						sawRolloutStatus = true
 						model.UpdateResource(idx, deploy.StatusBuilding, "Building image", nil)
 						model.AddBuildLog(idx, "Status changed to: BUILDING")
 
@@ -1131,11 +2110,13 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 								func(log string) {
 									model.AddBuildLog(idx, log)
 								},
+								d.timeout,
 							)
 							lw.Start()
 							logWatcher = lw
 						}
 					case "DEPLOYING":
+						sawRolloutStatus = true
 						if logWatcher != nil {
 							logWatcher.Stop()
 							logWatcher = nil
@@ -1143,29 +2124,42 @@ func (d *Deployment) deployResourceInteractive(resource *deploy.Resource, model 
 						model.UpdateResource(idx, deploy.StatusDeploying, "Deploying to cluster", nil)
 						model.AddBuildLog(idx, "Status changed to: DEPLOYING")
 					case "DEPLOYED":
-						// If skipBuild is false (AutoGenerated=true), we MUST have seen BUILDING status
-						if resource.AutoGenerated && !sawBuildingStatus {
-							// This is a mistake - continue monitoring
+						if !deployedStatusIsFinal(resource.AutoGenerated, sawRolloutStatus, baseline, rollout.DeployedRevision) {
+							lastStatus = ""
 							continue
 						}
 						if logWatcher != nil {
 							logWatcher.Stop()
 						}
+
 						model.UpdateResource(idx, deploy.StatusComplete, "Deployed successfully", nil)
 						model.AddBuildLog(idx, fmt.Sprintf("Deployment completed with status: %s", status))
 						return
 					case "FAILED":
+						// Ignore stale FAILED status from previous builds, unless:
+						// 1. We've seen the status change (new build started and then failed)
+						// 2. The grace period has expired (no status change = new build failed immediately)
+						// 3. Initial status wasn't FAILED (no stale status to worry about)
+						if initialStatus == "FAILED" && !sawStatusChange && !staleGracePeriodExpired {
+							continue
+						}
 						if logWatcher != nil {
 							logWatcher.Stop()
 						}
-						model.UpdateResource(idx, deploy.StatusFailed, "Deployment failed", fmt.Errorf("resource deployment failed"))
+						model.UpdateResource(idx, deploy.StatusFailed, "Deployment failed", core.MarkExpectedError(
+							failureError("resource deployment failed", message),
+							core.CLIErrorOperational,
+						))
 						model.AddBuildLog(idx, "Status changed to: FAILED - Deployment failed")
 						return
 					case "DEACTIVATED", "DEACTIVATING", "DELETING":
 						if logWatcher != nil {
 							logWatcher.Stop()
 						}
-						model.UpdateResource(idx, deploy.StatusFailed, fmt.Sprintf("Unexpected status: %s", status), fmt.Errorf("resource is being deactivated or deleted"))
+						model.UpdateResource(idx, deploy.StatusFailed, fmt.Sprintf("Unexpected status: %s", status), core.MarkExpectedError(
+							fmt.Errorf("resource is being deactivated or deleted"),
+							core.CLIErrorOperational,
+						))
 						model.AddBuildLog(idx, fmt.Sprintf("Unexpected status: %s", status))
 						return
 					default:
@@ -1196,6 +2190,7 @@ func (d *Deployment) deployAdditionalResource(resource *deploy.Resource, model *
 			if metadata, ok := result.Metadata.(map[string]interface{}); ok {
 				if name, exists := metadata["name"]; exists && fmt.Sprintf("%v", name) == resource.Name {
 					// Apply this specific resource
+					baseline := readRolloutBaseline(strings.ToLower(resource.Kind), resource.Name)
 					results, err := ApplyResources([]core.Result{result})
 					if err != nil {
 						model.UpdateResource(idx, deploy.StatusFailed, "Failed to apply", err)
@@ -1204,9 +2199,22 @@ func (d *Deployment) deployAdditionalResource(resource *deploy.Resource, model *
 					}
 					for _, result := range results {
 						if result.Result.Status == "failed" {
-							model.UpdateResource(idx, deploy.StatusFailed, "Failed to apply", errors.New(result.Result.ErrorMsg))
-							model.AddBuildLog(idx, fmt.Sprintf("Resource %s failed to apply: %v", result.Name, result.Result.ErrorMsg))
+							errorDetails := result.Result.ErrorMsg
+							if errorDetails == "" {
+								errorDetails = "Failed to apply"
+							}
+							model.UpdateResource(idx, deploy.StatusFailed, errorDetails, nil)
+							model.AddBuildLog(idx, fmt.Sprintf("Resource %s failed to apply: %s", result.Name, errorDetails))
 							return
+						}
+						// Store callback secret from apply result if present (only available on first deployment)
+						if result.Result.CallbackSecret != "" {
+							resource.SetCallbackSecret(result.Result.CallbackSecret)
+							model.AddBuildLog(idx, fmt.Sprintf("Callback secret configured: %s", result.Result.CallbackSecret))
+						}
+						// Store metadata URL from apply result
+						if result.Result.MetadataURL != "" {
+							resource.SetMetadataURL(result.Result.MetadataURL)
 						}
 					}
 					model.AddBuildLog(idx, "Resource applied, monitoring status...")
@@ -1214,7 +2222,7 @@ func (d *Deployment) deployAdditionalResource(resource *deploy.Resource, model *
 					// For resources that need monitoring, start status polling
 					needsMonitoring := false
 					switch strings.ToLower(resource.Kind) {
-					case "agent", "function", "job", "sandbox":
+					case "agent", "function", "job", "sandbox", "application":
 						needsMonitoring = true
 					case "volumetemplate":
 						needsMonitoring = false
@@ -1226,24 +2234,37 @@ func (d *Deployment) deployAdditionalResource(resource *deploy.Resource, model *
 						model.AddBuildLog(idx, "Verifying deployment status...")
 
 						// Simple status monitoring for additional resources
+						// Additional resources use a shorter default (10m) than the main resource (1h),
+						// but respect the user-specified --timeout if explicitly provided.
+						additionalTimeout := 10 * time.Minute
+						if d.timeoutExplicit {
+							additionalTimeout = d.timeout
+						}
 						ticker := time.NewTicker(3 * time.Second)
-						timeout := time.After(10 * time.Minute)
+						timeout := time.After(additionalTimeout)
 						lastStatus := "" // Track last status to avoid duplicate logs
 						var logWatcher interface{ Stop() }
 						buildLogStarted := false
-						sawBuildingStatus := false // Track if we've seen BUILDING status
+						sawRolloutStatus := false // Track if we've seen the new rollout (BUILDING or DEPLOYING)
 
 						for {
 							select {
 							case <-timeout:
-								model.UpdateResource(idx, deploy.StatusFailed, "Timeout", fmt.Errorf("deployment timed out"))
+								if logWatcher != nil {
+									logWatcher.Stop()
+								}
+								model.UpdateResource(idx, deploy.StatusFailed, "Timeout", core.MarkExpectedError(
+									fmt.Errorf("deployment timed out after %s", additionalTimeout),
+									core.CLIErrorOperational,
+								))
 								ticker.Stop()
 								return
 							case <-ticker.C:
-								status, err := getResourceStatus(strings.ToLower(resource.Kind), resource.Name)
+								rollout, err := getResourceRollout(strings.ToLower(resource.Kind), resource.Name)
 								if err != nil {
 									continue
 								}
+								status, message := rollout.Status, rollout.Message
 
 								// Logs handling
 								if status != lastStatus {
@@ -1254,7 +2275,7 @@ func (d *Deployment) deployAdditionalResource(resource *deploy.Resource, model *
 									case "UPLOADING":
 										model.UpdateResource(idx, deploy.StatusUploading, "Uploading code", nil)
 									case "BUILDING":
-										sawBuildingStatus = true
+										sawRolloutStatus = true
 										model.UpdateResource(idx, deploy.StatusBuilding, "Building image", nil)
 
 										// Start build log watcher if not already started
@@ -1271,25 +2292,27 @@ func (d *Deployment) deployAdditionalResource(resource *deploy.Resource, model *
 												func(log string) {
 													model.AddBuildLog(idx, log)
 												},
+												additionalTimeout,
 											)
 											lw.Start()
 											logWatcher = lw
 										}
 									case "DEPLOYING":
+										sawRolloutStatus = true
 										if logWatcher != nil {
 											logWatcher.Stop()
 											logWatcher = nil
 										}
 										model.UpdateResource(idx, deploy.StatusDeploying, "Deploying to cluster", nil)
 									case "DEPLOYED":
-										// If skipBuild is false (AutoGenerated=true), we MUST have seen BUILDING status
-										if resource.AutoGenerated && !sawBuildingStatus {
-											// This is a mistake - continue monitoring
+										if !deployedStatusIsFinal(resource.AutoGenerated, sawRolloutStatus, baseline, rollout.DeployedRevision) {
+											lastStatus = ""
 											continue
 										}
 										if logWatcher != nil {
 											logWatcher.Stop()
 										}
+
 										model.UpdateResource(idx, deploy.StatusComplete, "Applied successfully", nil)
 										ticker.Stop()
 										return
@@ -1297,14 +2320,20 @@ func (d *Deployment) deployAdditionalResource(resource *deploy.Resource, model *
 										if logWatcher != nil {
 											logWatcher.Stop()
 										}
-										model.UpdateResource(idx, deploy.StatusFailed, "Failed", fmt.Errorf("deployment failed"))
+										model.UpdateResource(idx, deploy.StatusFailed, "Failed", core.MarkExpectedError(
+											failureError("deployment failed", message),
+											core.CLIErrorOperational,
+										))
 										ticker.Stop()
 										return
 									case "DEACTIVATED", "DEACTIVATING", "DELETING":
 										if logWatcher != nil {
 											logWatcher.Stop()
 										}
-										model.UpdateResource(idx, deploy.StatusFailed, fmt.Sprintf("Unexpected status: %s", status), fmt.Errorf("resource is being deactivated or deleted"))
+										model.UpdateResource(idx, deploy.StatusFailed, fmt.Sprintf("Unexpected status: %s", status), core.MarkExpectedError(
+											fmt.Errorf("resource is being deactivated or deleted"),
+											core.CLIErrorOperational,
+										))
 										ticker.Stop()
 										return
 									default:
@@ -1330,6 +2359,213 @@ func (d *Deployment) deployAdditionalResource(resource *deploy.Resource, model *
 	}
 }
 
+func (d *Deployment) printStructuredOutput(outputFmt string, startTime time.Time, failed bool, deployErr error) {
+	config := core.GetConfig()
+	if config.Type == "" {
+		config.Type = "unknown"
+	}
+	duration := time.Since(startTime).Round(time.Second).String()
+
+	type deployResourceResult struct {
+		Kind        string              `json:"kind"`
+		Name        string              `json:"name"`
+		Status      string              `json:"status"`
+		URL         string              `json:"url,omitempty"`
+		Error       string              `json:"error,omitempty"`
+		Diagnostics *deploy.Diagnostics `json:"diagnostics,omitempty" yaml:"diagnostics,omitempty"`
+		// Note is a human-readable remark about the outcome, e.g. that a
+		// submission has not finished. Optional; absent from older output.
+		Note string `json:"note,omitempty" yaml:"note,omitempty"`
+	}
+
+	type deployResult struct {
+		Resources     []deployResourceResult `json:"resources"`
+		Success       bool                   `json:"success"`
+		TotalDuration string                 `json:"totalDuration"`
+	}
+
+	result := deployResult{
+		Success:       !failed,
+		TotalDuration: duration,
+	}
+
+	var resourceStatus string
+	for _, o := range d.observations {
+		if o.kind == config.Type && o.name == d.name {
+			resourceStatus = o.rollout.Status
+			break
+		}
+	}
+	// Keep the waited-for snapshot; a plain submission reads the status itself.
+	if resourceStatus == "" {
+		if failed {
+			resourceStatus = "FAILED"
+		} else {
+			// Wait briefly for the backend to update the resource status
+			time.Sleep(200 * time.Millisecond)
+			if status, err := getResourceStatus(config.Type, d.name); err == nil {
+				resourceStatus = status
+			} else {
+				resourceStatus = "DEPLOYING"
+			}
+		}
+	}
+
+	res := deployResourceResult{
+		Kind:   config.Type,
+		Name:   d.name,
+		Status: resourceStatus,
+	}
+	if d.metadataURL != "" {
+		res.URL = d.metadataURL
+	}
+	if failed && deployErr != nil {
+		res.Error = deployErr.Error()
+	}
+	if !failed && !d.wait && needsDeployMonitoring(config.Type) {
+		res.Note = deploy.SubmittedNote(config.Type, d.name)
+	}
+	for _, o := range d.observations {
+		observed := deployResourceResult{Kind: o.kind, Name: o.name, Status: o.rollout.Status, Diagnostics: o.diagnostics, Note: o.notice}
+		if observed.Status == "" {
+			observed.Status = "DEPLOYING"
+		}
+		if o.err != nil {
+			observed.Error = o.err.Error()
+		}
+		if o.kind == config.Type && o.name == d.name {
+			res.Status, res.Diagnostics, res.Note = observed.Status, observed.Diagnostics, observed.Note
+			if o.err == nil {
+				res.Error = ""
+			}
+		} else {
+			result.Resources = append(result.Resources, observed)
+		}
+	}
+	result.Resources = append([]deployResourceResult{res}, result.Resources...)
+
+	switch outputFmt {
+	case "json":
+		data, _ := json.MarshalIndent(result, "", "  ")
+		fmt.Println(string(data))
+	case "yaml":
+		data, _ := yaml.Marshal(result)
+		fmt.Print(string(data))
+	}
+}
+
+type dryRunFile struct {
+	Name string `json:"name" yaml:"name"`
+	Size int64  `json:"size" yaml:"size"`
+}
+
+type dryRunResult struct {
+	DryRun    bool          `json:"dryRun" yaml:"dryRun"`
+	Resources []core.Result `json:"resources" yaml:"resources"`
+	Files     []dryRunFile  `json:"files,omitempty" yaml:"files,omitempty"`
+}
+
+func (d *Deployment) printDryRunStructuredOutput(outputFmt string, skipBuild bool) error {
+	data, err := d.renderDryRunStructuredOutput(outputFmt, skipBuild)
+	if err != nil {
+		return err
+	}
+	switch outputFmt {
+	case "json":
+		fmt.Println(string(data))
+	case "yaml":
+		fmt.Print(string(data))
+	}
+	return nil
+}
+
+func (d *Deployment) renderDryRunStructuredOutput(outputFmt string, skipBuild bool) ([]byte, error) {
+	files, err := d.collectDryRunFiles(skipBuild)
+	if err != nil {
+		return nil, err
+	}
+	result := dryRunResult{
+		DryRun:    true,
+		Resources: d.blaxelDeployments,
+		Files:     files,
+	}
+	switch outputFmt {
+	case "json":
+		return json.MarshalIndent(result, "", "  ")
+	case "yaml":
+		return yaml.Marshal(result)
+	default:
+		return nil, core.MarkExpectedError(
+			fmt.Errorf("unsupported dry-run output format %q", outputFmt),
+			core.CLIErrorValidation,
+		)
+	}
+}
+
+func (d *Deployment) collectDryRunFiles(skipBuild bool) ([]dryRunFile, error) {
+	config := core.GetConfig()
+	if skipBuild || config.Image != "" {
+		return nil, nil
+	}
+	if d.archive == nil {
+		return nil, nil
+	}
+	if core.IsVolumeTemplate(config.Type) {
+		return collectDryRunTarFiles(d.archive.Name())
+	}
+	return collectDryRunZipFiles(d.archive.Name())
+}
+
+func collectDryRunZipFiles(path string) ([]dryRunFile, error) {
+	zipFile, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to reopen zip file: %w", err)
+	}
+	defer func() { _ = zipFile.Close() }()
+
+	fileInfo, err := zipFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get file info: %w", err)
+	}
+	zipReader, err := zip.NewReader(zipFile, fileInfo.Size())
+	if err != nil {
+		return nil, fmt.Errorf("failed to create zip reader: %w", err)
+	}
+	files := make([]dryRunFile, 0, len(zipReader.File))
+	for _, file := range zipReader.File {
+		files = append(files, dryRunFile{
+			Name: file.Name,
+			Size: int64(file.FileInfo().Size()),
+		})
+	}
+	return files, nil
+}
+
+func collectDryRunTarFiles(path string) ([]dryRunFile, error) {
+	tarFile, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to reopen tar file: %w", err)
+	}
+	defer func() { _ = tarFile.Close() }()
+
+	tarReader := tar.NewReader(tarFile)
+	var files []dryRunFile
+	for {
+		header, err := tarReader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read tar header: %w", err)
+		}
+		files = append(files, dryRunFile{
+			Name: header.Name,
+			Size: header.Size,
+		})
+	}
+	return files, nil
+}
+
 func (d *Deployment) Ready() {
 	config := core.GetConfig()
 
@@ -1340,9 +2576,52 @@ func (d *Deployment) Ready() {
 	}
 
 	currentWorkspace := core.GetWorkspace()
-	appUrl := core.GetAppURL()
-	availableAt := fmt.Sprintf("It is available at: %s/%s/global-agentic-network/%s/%s", appUrl, currentWorkspace, config.Type, d.name)
-	core.PrintSuccess(fmt.Sprintf("Deployment applied successfully\n%s", availableAt))
+	appUrl := blaxel.GetAppURL()
+	consoleUrl := fmt.Sprintf("%s/%s/global-agentic-network/%s/%s", appUrl, currentWorkspace, config.Type, d.name)
+
+	core.PrintSuccess("Deployment applied successfully")
+	if !d.wait && needsDeployMonitoring(config.Type) {
+		core.PrintInfo(deploy.SubmittedNote(config.Type, d.name))
+	}
+	for _, o := range d.observations {
+		if o.notice != "" {
+			core.PrintInfo(o.notice)
+		}
+	}
+	fmt.Println()
+	core.PrintInfoWithCommand("Console:", consoleUrl)
+	core.PrintInfoWithCommand("Status: ", fmt.Sprintf("bl get %s %s --watch", config.Type, d.name))
+
+	// Show logs hint for resource types that support it
+	switch config.Type {
+	case "agent", "function", "sandbox", "job":
+		core.PrintInfoWithCommand("Logs:   ", fmt.Sprintf("bl logs %s %s", config.Type, d.name))
+	}
+
+	// Show run/curl hints (workload is still deploying at this point)
+	fmt.Println()
+	core.PrintInfo("Once deployed, you can run your workload with:")
+
+	switch config.Type {
+	case "agent":
+		core.PrintInfoWithCommand("Run:    ", fmt.Sprintf("bl run %s %s -d '{\"inputs\": \"Hello\"}'", config.Type, d.name))
+	case "sandbox":
+		core.PrintInfoWithCommand("Run:    ", fmt.Sprintf("bl run sandbox %s --method GET --path /filesystem//tmp", d.name))
+	case "function", "model":
+		core.PrintInfoWithCommand("Run:    ", fmt.Sprintf("bl run %s %s", config.Type, d.name))
+	case "job":
+		core.PrintInfoWithCommand("Run:    ", fmt.Sprintf("bl run %s %s -f batch.json", config.Type, d.name))
+	}
+
+	if d.metadataURL != "" {
+		core.PrintInfoWithCommand("Curl:   ", fmt.Sprintf("curl -H \"X-Blaxel-Workspace: %s\" -H \"X-Blaxel-Authorization: Bearer $(bl token)\" %s", currentWorkspace, d.metadataURL))
+	}
+
+	// Check for callback secret (only for agents, only shown on first deployment)
+	if config.Type == "agent" && d.callbackSecret != "" {
+		fmt.Println()
+		core.PrintInfoWithCommand("Run async:", fmt.Sprintf("bl run agent %s --params async=true -d '{\"inputs\": \"Hello world\"}'", d.name))
+	}
 }
 
 // progressReader wraps an io.Reader and reports progress
@@ -1360,6 +2639,39 @@ func (pr *progressReader) Read(p []byte) (int, error) {
 		pr.callback(pr.read, pr.total)
 	}
 	return n, err
+}
+
+// UploadWithRetry attempts the upload up to 5 times with exponential backoff.
+// On each retry it calls refreshURL to re-apply the resource and obtain a fresh
+// presigned URL, since the previous one becomes invalid after a failed attempt.
+func (d *Deployment) UploadWithRetry(url string, refreshURL func() (string, error)) error {
+	const maxRetries = 5
+
+	currentURL := url
+	var lastErr error
+	for attempt := range maxRetries {
+		if attempt > 0 {
+			backoff := time.Duration(1<<uint(attempt-1)) * time.Second
+			time.Sleep(backoff)
+			newURL, err := refreshURL()
+			if err != nil {
+				lastErr = fmt.Errorf("failed to refresh upload URL: %w", err)
+				continue
+			}
+			currentURL = newURL
+		}
+		lastErr = d.Upload(currentURL)
+		if lastErr == nil {
+			return nil
+		}
+	}
+	return lastErr
+}
+
+// WithUploadMetadata declares the object metadata the presigned URL was signed
+// for. It must match exactly: extra, missing or altered values fail the upload.
+func (d *Deployment) WithUploadMetadata(metadata map[string]string) {
+	d.uploadMetadata = metadata
 }
 
 func (d *Deployment) Upload(url string) error {
@@ -1403,6 +2715,14 @@ func (d *Deployment) Upload(url string) error {
 		req.Header.Set("Content-Type", "application/zip")
 	}
 
+	// Only what the caller says was signed. These headers are part of the URL's
+	// signature, so sending one the platform did not sign is rejected outright.
+	// Keeping this explicit also prevents non-build uploads from inheriting
+	// unrelated global build configuration.
+	for name, value := range d.uploadMetadata {
+		req.Header.Set("x-amz-meta-"+name, value)
+	}
+
 	// Perform the request
 	client := &http.Client{}
 	resp, err := client.Do(req)
@@ -1424,36 +2744,105 @@ func (d *Deployment) IgnoredPaths() []string {
 	if err != nil {
 		return []string{
 			".blaxel",
+			".env.build",
+			".docker",
 			".git",
 			"dist",
 			".venv",
 			"venv",
 			"node_modules",
 			".env",
+			".env*",
 			".next",
 			"__pycache__",
 		}
 	}
-	return strings.Split(string(content), "\n")
+
+	// Parse the .blaxelignore file, filtering out comments and empty lines
+	lines := strings.Split(string(content), "\n")
+	ignoredPaths := []string{}
+	for _, line := range lines {
+		// Trim whitespace
+		line = strings.TrimSpace(line)
+		// Skip empty lines and comments (lines starting with #)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Handle inline comments (e.g., "path #comment")
+		if idx := strings.Index(line, "#"); idx != -1 {
+			line = strings.TrimSpace(line[:idx])
+			// Skip if nothing remains after removing inline comment
+			if line == "" {
+				continue
+			}
+		}
+		ignoredPaths = append(ignoredPaths, line)
+	}
+	// Keep .env.build excluded even if an earlier pattern re-includes it.
+	return append(ignoredPaths, ".env.build")
 }
 
-func (d *Deployment) shouldIgnorePath(path string, ignoredPaths []string) bool {
-	for _, ignoredPath := range ignoredPaths {
-		if strings.HasPrefix(path, filepath.Join(d.cwd, ignoredPath)) {
-			return true
-		}
-		if strings.Contains(path, "/"+ignoredPath+"/") {
-			return true
-		}
-		if strings.HasSuffix(path, "/"+ignoredPath) {
-			return true
-		}
+type ignoredPathMatcher struct {
+	root    string
+	matcher *patternmatcher.PatternMatcher
+}
+
+func newIgnoredPathMatcher(root string, patterns []string) (*ignoredPathMatcher, error) {
+	normalizedPatterns := make([]string, 0, len(patterns))
+	for _, pattern := range patterns {
+		normalizedPatterns = append(normalizedPatterns, normalizeIgnorePattern(pattern))
 	}
-	return false
+
+	matcher, err := patternmatcher.New(normalizedPatterns)
+	if err != nil {
+		return nil, fmt.Errorf("invalid .blaxelignore pattern: %w", err)
+	}
+	return &ignoredPathMatcher{root: root, matcher: matcher}, nil
+}
+
+// normalizeIgnorePattern preserves the previous behavior where literal paths
+// matched at any depth. Glob patterns retain Docker ignore-file semantics.
+func normalizeIgnorePattern(pattern string) string {
+	negated := strings.HasPrefix(pattern, "!")
+	if negated {
+		pattern = pattern[1:]
+	}
+
+	anchored := strings.HasPrefix(pattern, "/") || strings.HasPrefix(pattern, "./")
+	pattern = strings.TrimPrefix(strings.TrimPrefix(pattern, "./"), "/")
+	if !anchored && !strings.ContainsAny(pattern, "*?[") {
+		pattern = "**/" + pattern
+	}
+
+	if negated {
+		return "!" + pattern
+	}
+	return pattern
+}
+
+func (m *ignoredPathMatcher) matches(path string) (bool, error) {
+	relativePath, err := filepath.Rel(m.root, path)
+	if err != nil {
+		return false, fmt.Errorf("resolve ignored path %q: %w", path, err)
+	}
+	return m.matcher.MatchesOrParentMatches(toArchivePath(relativePath))
+}
+
+// Ignored directories can only be pruned when no later exclusion pattern can
+// re-include one of their descendants.
+func (m *ignoredPathMatcher) canSkipIgnoredDirectory() bool {
+	return !m.matcher.Exclusions()
+}
+
+// toArchivePath normalizes a file path for use in zip/tar archives.
+// Archives must always use forward slashes regardless of the host OS.
+func toArchivePath(p string) string {
+	return strings.ReplaceAll(p, "\\", "/")
 }
 
 type archiveWriter interface {
 	addFile(filePath string, headerName string) error
+	addBytes(data []byte, headerName string) error
 	close() error
 }
 
@@ -1464,6 +2853,22 @@ type zipArchiveWriter struct {
 
 func (z *zipArchiveWriter) addFile(filePath string, headerName string) error {
 	return z.deployment.addFileToZip(z.writer, filePath, headerName)
+}
+
+func (z *zipArchiveWriter) addBytes(data []byte, headerName string) error {
+	headerName = toArchivePath(headerName)
+	header := &zip.FileHeader{
+		Name:   headerName,
+		Method: zip.Deflate,
+	}
+	w, err := z.writer.CreateHeader(header)
+	if err != nil {
+		return fmt.Errorf("failed to create zip entry for %s: %w", headerName, err)
+	}
+	if _, err := w.Write(data); err != nil {
+		return fmt.Errorf("failed to write zip entry for %s: %w", headerName, err)
+	}
+	return nil
 }
 
 func (z *zipArchiveWriter) close() error {
@@ -1479,17 +2884,45 @@ func (t *tarArchiveWriter) addFile(filePath string, headerName string) error {
 	return t.deployment.addFileToTar(t.writer, filePath, headerName)
 }
 
+func (t *tarArchiveWriter) addBytes(data []byte, headerName string) error {
+	headerName = toArchivePath(headerName)
+	header := &tar.Header{
+		Name: headerName,
+		Size: int64(len(data)),
+		Mode: 0600,
+	}
+	if err := t.writer.WriteHeader(header); err != nil {
+		return fmt.Errorf("failed to write tar header for %s: %w", headerName, err)
+	}
+	if _, err := t.writer.Write(data); err != nil {
+		return fmt.Errorf("failed to write tar entry for %s: %w", headerName, err)
+	}
+	return nil
+}
+
 func (t *tarArchiveWriter) close() error {
 	return t.writer.Close()
 }
 
-func (d *Deployment) createArchive(fileExt string, writer archiveWriter) error {
+func (d *Deployment) createArchive(_ string, writer archiveWriter) error {
 	config := core.GetConfig()
 
+	// The selection is nil for non-source builds; deploys and pushes without one
+	// keep their archive membership, including legacy -d injections.
+	// A volume template picked interactively after the selection was resolved has no Dockerfile.
+	selected := d.dockerfile
+	if core.IsVolumeTemplate(config.Type) {
+		selected = nil
+	}
+
 	// For volume-template, don't apply ignore logic
-	var ignoredPaths []string
+	var ignoreMatcher *ignoredPathMatcher
 	if !core.IsVolumeTemplate(config.Type) {
-		ignoredPaths = d.IgnoredPaths()
+		var err error
+		ignoreMatcher, err = newIgnoredPathMatcher(d.cwd, d.IgnoredPaths())
+		if err != nil {
+			return err
+		}
 	}
 
 	// Determine the root directory to archive
@@ -1504,8 +2937,20 @@ func (d *Deployment) createArchive(fileExt string, writer archiveWriter) error {
 
 		// Validate that the directory exists
 		if _, err := os.Stat(archiveRoot); err != nil {
-			return fmt.Errorf("volume template directory does not exist: %s", volumeDir)
+			if os.IsNotExist(err) {
+				return core.MarkExpectedError(
+					fmt.Errorf("volume template directory does not exist: %s", volumeDir),
+					core.CLIErrorNotFound,
+				)
+			}
+			return fmt.Errorf("failed to inspect volume template directory %q: %w", volumeDir, err)
 		}
+	}
+
+	// Volume templates never ship their CLI config as content, whatever its name.
+	isConfigFile := func(path string) bool {
+		return filepath.Base(path) == "blaxel.toml" ||
+			(d.configFile != "" && path == filepath.Join(d.cwd, d.folder, d.configFile))
 	}
 
 	// Count total files for progress tracking (only for volume-template)
@@ -1514,6 +2959,10 @@ func (d *Deployment) createArchive(fileExt string, writer archiveWriter) error {
 	if core.IsVolumeTemplate(config.Type) && d.progressCallback != nil {
 		_ = filepath.WalkDir(archiveRoot, func(path string, info os.DirEntry, err error) error {
 			if err != nil || path == archiveRoot {
+				return nil
+			}
+			// Exclude the config file from the count (it won't be archived)
+			if isConfigFile(path) {
 				return nil
 			}
 			totalFiles++
@@ -1526,8 +2975,28 @@ func (d *Deployment) createArchive(fileExt string, writer archiveWriter) error {
 			return err
 		}
 
+		// Suppress canonical files before the normal walk; the selected bytes
+		// are streamed once at the end, even when the source is ignored.
+		if selected != nil && (path == filepath.Join(archiveRoot, "Dockerfile") || path == filepath.Join(archiveRoot, "Dockerfile.dockerignore")) {
+			return nil
+		}
+
 		// Only apply ignore logic for non-volume-template types
-		if !core.IsVolumeTemplate(config.Type) && d.shouldIgnorePath(path, ignoredPaths) {
+		if ignoreMatcher != nil {
+			ignored, err := ignoreMatcher.matches(path)
+			if err != nil {
+				return err
+			}
+			if ignored {
+				if info.IsDir() && ignoreMatcher.canSkipIgnoredDirectory() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+
+		// For volume-templates, exclude the config file from the archive
+		if core.IsVolumeTemplate(config.Type) && isConfigFile(path) {
 			return nil
 		}
 
@@ -1539,6 +3008,9 @@ func (d *Deployment) createArchive(fileExt string, writer archiveWriter) error {
 		if err != nil {
 			return err
 		}
+
+		// Normalize to forward slashes for archive paths (zip/tar expect forward slashes)
+		relPath = toArchivePath(relPath)
 
 		err = writer.addFile(path, relPath)
 		if err != nil {
@@ -1563,13 +3035,51 @@ func (d *Deployment) createArchive(fileExt string, writer archiveWriter) error {
 	}
 
 	if d.folder != "" {
-		blaxelTomlPath := filepath.Join(d.cwd, d.folder, "blaxel.toml")
-		if err := writer.addFile(blaxelTomlPath, "blaxel.toml"); err != nil {
+		// Skip blaxel.toml for volume-templates (it's a CLI config, not volume content)
+		if !core.IsVolumeTemplate(config.Type) {
+			blaxelTomlPath := filepath.Join(d.cwd, d.folder, "blaxel.toml")
+			if err := writer.addFile(blaxelTomlPath, "blaxel.toml"); err != nil {
+				return err
+			}
+		}
+		if selected == nil {
+			dockerfilePath := filepath.Join(d.cwd, d.folder, "Dockerfile")
+			if err := writer.addFile(dockerfilePath, "Dockerfile"); err != nil {
+				return err
+			}
+		}
+	}
+
+	// The builder reads blaxel.toml from the archive, so promote the config the CLI
+	// read, the way -d promotes <folder>/blaxel.toml. The last entry wins.
+	if d.configFile != "" && !core.IsVolumeTemplate(config.Type) {
+		if err := writer.addFile(filepath.Join(d.cwd, d.folder, d.configFile), "blaxel.toml"); err != nil {
 			return err
 		}
-		dockerfilePath := filepath.Join(d.cwd, d.folder, "Dockerfile")
-		if err := writer.addFile(dockerfilePath, "Dockerfile"); err != nil {
+	}
+
+	if selected != nil {
+		if err := writer.addFile(selected.Path, "Dockerfile"); err != nil {
 			return err
+		}
+		if selected.IgnorePath != "" {
+			if err := writer.addFile(selected.IgnorePath, "Dockerfile.dockerignore"); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Inject Docker registry config if available
+	if d.dockerConfigJSON != nil {
+		if err := writer.addBytes(d.dockerConfigJSON, ".docker/config.json"); err != nil {
+			return fmt.Errorf("failed to add docker config to archive: %w", err)
+		}
+	}
+
+	// Inject .env.build file if available (skip for volume-templates, which don't use Docker builds)
+	if d.buildEnvContent != nil && !core.IsVolumeTemplate(config.Type) {
+		if err := writer.addBytes(d.buildEnvContent, ".env.build"); err != nil {
+			return fmt.Errorf("failed to add .env.build to archive: %w", err)
 		}
 	}
 
@@ -1626,6 +3136,9 @@ func (d *Deployment) Tar() error {
 }
 
 func (d *Deployment) addFileToZip(zipWriter *zip.Writer, filePath string, headerName string) error {
+	// Normalize header name to forward slashes (zip spec requires forward slashes)
+	headerName = toArchivePath(headerName)
+
 	if _, err := os.Stat(filePath); err == nil {
 		fileInfo, err := os.Stat(filePath)
 		if err != nil {
@@ -1668,6 +3181,9 @@ func (d *Deployment) addFileToZip(zipWriter *zip.Writer, filePath string, header
 }
 
 func (d *Deployment) addFileToTar(tarWriter *tar.Writer, filePath string, headerName string) error {
+	// Normalize header name to forward slashes (tar spec expects forward slashes)
+	headerName = toArchivePath(headerName)
+
 	if _, err := os.Lstat(filePath); err == nil {
 		// Use Lstat instead of Stat to not follow symlinks
 		fileInfo, err := os.Lstat(filePath)
@@ -1723,8 +3239,8 @@ func (d *Deployment) Print(skipBuild bool) error {
 		fmt.Print(deployment.ToString())
 		fmt.Println("---")
 	}
-	if !skipBuild {
-		config := core.GetConfig()
+	config := core.GetConfig()
+	if !skipBuild && config.Image == "" {
 		if core.IsVolumeTemplate(config.Type) {
 			// Ensure archive is created before trying to print it
 			if d.archive == nil {
@@ -1807,7 +3323,7 @@ func (d *Deployment) PrintTar() error {
 	return nil
 }
 
-func deployPackage(dryRun bool, name string) bool {
+func deployPackage(dryRun bool, name string, wait bool, timeout string) bool {
 	commands, err := getDeployCommands(dryRun, name)
 	if err != nil {
 		err = fmt.Errorf("failed to get package commands: %w", err)
@@ -1819,14 +3335,29 @@ func deployPackage(dryRun bool, name string) bool {
 		return false
 	}
 
+	forwardWaitFlags(commands, wait, timeout)
 	server.RunCommands(commands, true)
 	return true
+}
+
+// forwardWaitFlags passes --wait (and --timeout, which only matters with it) to
+// each per-package deploy. Without --wait the packages deploy exactly as before.
+func forwardWaitFlags(commands []server.PackageCommand, wait bool, timeout string) {
+	if !wait {
+		return
+	}
+	for i := range commands {
+		commands[i].Args = append(commands[i].Args, "--wait")
+		if timeout != "" {
+			commands[i].Args = append(commands[i].Args, "--timeout", timeout)
+		}
+	}
 }
 
 func getDeployCommands(dryRun bool, defaultName string) ([]server.PackageCommand, error) {
 	pwd, err := os.Getwd()
 	if err != nil {
-		return nil, fmt.Errorf("error getting current directory: %v", err)
+		return nil, fmt.Errorf("error getting current directory: %w", err)
 	}
 	command := server.PackageCommand{
 		Name:    "root",
@@ -1869,4 +3400,13 @@ func getDeployCommands(dryRun bool, defaultName string) ([]server.PackageCommand
 		commands = append(commands, command)
 	}
 	return commands, nil
+}
+
+// isBlaxelErrorDeploy checks if an error is a blaxel API error and sets the apiErr pointer
+func isBlaxelErrorDeploy(err error, apiErr **blaxel.Error) bool {
+	if e, ok := err.(*blaxel.Error); ok {
+		*apiErr = e
+		return true
+	}
+	return false
 }

@@ -3,13 +3,14 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
+	blaxel "github.com/blaxel-ai/sdk-go"
+	"github.com/blaxel-ai/toolkit/cli/connect"
 	"github.com/blaxel-ai/toolkit/cli/core"
-	"github.com/blaxel-ai/toolkit/cli/sandbox"
-	"github.com/blaxel-ai/toolkit/sdk"
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 func init() {
@@ -21,8 +22,8 @@ func init() {
 func ConnectCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "connect",
-		Short: "Connect into your sandbox resources",
-		Long:  "Connect into your sandbox resources with interactive interfaces",
+		Short: "Open an interactive terminal session to a sandbox",
+		Long:  "Open an interactive terminal session to a sandbox",
 	}
 
 	cmd.AddCommand(ConnectSandboxCmd())
@@ -30,38 +31,22 @@ func ConnectCmd() *cobra.Command {
 }
 
 func ConnectSandboxCmd() *cobra.Command {
-	var debug bool
-	var url string
-
 	cmd := &cobra.Command{
-		Use:     "sandbox [sandbox-name]",
-		Aliases: []string{"sb", "sbx"},
-		Short:   "Connect to a sandbox environment",
-		Long: `Connect to a sandbox environment using an interactive shell interface.
+		Use:               "sandbox [sandbox-name]",
+		Aliases:           []string{"sb", "sbx"},
+		Short:             "Connect to a sandbox environment",
+		ValidArgsFunction: GetConnectSandboxValidArgsFunction(),
+		Long: `Connect to a sandbox environment with an interactive terminal session.
 
-This command provides a terminal-like interface for:
-- Executing commands in the sandbox
-- Browsing files and directories
-- Managing the sandbox environment
+This command opens a direct terminal connection to your sandbox, similar to SSH.
+The terminal supports full ANSI colors, cursor movement, and interactive applications.
 
-The shell connects to your sandbox via MCP (Model Control Protocol) over WebSocket.
-
-Limitations:
-- Interactive commands (vim, nano, less, top) are not supported
-- Long-running commands may experience timeouts or interruptions
-- Use non-interactive alternatives (cat, echo, ps) instead
-
-Keyboard Shortcuts:
-- Enter: Execute command
-- ↑/↓: Navigate command history
-- Ctrl+L: Clear screen
-- Ctrl+C: Exit sandbox shell
+Press Ctrl+D to disconnect from the sandbox.
 
 Examples:
   bl connect sandbox my-sandbox
   bl connect sb my-sandbox
-  bl connect sandbox production-env
-  bl connect sandbox my-sandbox --url wss://custom.domain.com/sandbox/my-sandbox`,
+  bl connect sbx production-env`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			sandboxName := args[0]
@@ -70,109 +55,108 @@ Examples:
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			// Get the current workspace from SDK context
-			currentContext := sdk.CurrentContext()
-			workspace := currentContext.Workspace
-			if workspace == "" {
-				err := fmt.Errorf("no workspace found in current context. Please run 'bl login' first")
+
+			// Check if stdin is a terminal
+			if !term.IsTerminal(int(os.Stdin.Fd())) {
+				err := core.MarkExpectedError(
+					fmt.Errorf("this command requires an interactive terminal"),
+					core.CLIErrorUsage,
+				)
 				core.PrintError("Connect", err)
 				core.ExitWithError(err)
 			}
 
-			if url == "" {
-				client := core.GetClient()
-				// First, try to get the specific sandbox directly (more efficient)
-				response, err := client.GetSandboxWithResponse(ctx, sandboxName, &sdk.GetSandboxParams{})
-				if err != nil {
-					err = fmt.Errorf("error getting sandbox: %w", err)
-					core.PrintError("Connect", err)
-					core.ExitWithError(err)
-				}
+			workspace, token, err := sandboxTerminalAuthentication(ctx)
+			if err != nil {
+				err = core.MarkExpectedError(err, core.CLIErrorAuthentication)
+				core.PrintError("Connect", err)
+				core.ExitWithError(err)
+			}
 
-				if response.StatusCode() == 200 {
-					// Sandbox found, get the URL from metadata
-					if response.JSON200.Metadata.Url != nil && *response.JSON200.Metadata.Url != "" {
-						url = *response.JSON200.Metadata.Url
-					}
-				} else if response.StatusCode() == 404 {
-					// Sandbox not found, provide helpful error message with available sandboxes
-					err := fmt.Errorf("sandbox '%s' not found", sandboxName)
+			// Get the sandbox to retrieve its URL
+			client := core.GetClient()
+			sbx, err := client.Sandboxes.Get(ctx, sandboxName, blaxel.SandboxGetParams{})
+			if err != nil {
+				var apiErr *blaxel.Error
+				if isBlaxelError(err, &apiErr) && apiErr.StatusCode == 404 {
+					err := core.MarkExpectedError(
+						fmt.Errorf("sandbox '%s' not found", sandboxName),
+						core.CLIErrorNotFound,
+					)
 					core.PrintError("Connect", err)
 
-					// Now list sandboxes to show available options
-					listResponse, listErr := client.ListSandboxesWithResponse(ctx)
-					if listErr == nil && listResponse.StatusCode() == 200 && listResponse.JSON200 != nil {
-						sandboxes := *listResponse.JSON200
-						if len(sandboxes) > 0 {
-							names := make([]string, 0, len(sandboxes))
-							for _, sandbox := range sandboxes {
-								if sandbox.Metadata != nil && sandbox.Metadata.Name != nil {
-									names = append(names, *sandbox.Metadata.Name)
-								}
-							}
-							if len(names) > 0 {
-								core.Print(fmt.Sprintf("Available sandboxes: %s\n", strings.Join(names, ", ")))
+					// List available sandboxes
+					sandboxes, listErr := client.Sandboxes.List(ctx, blaxel.SandboxListParams{})
+					if listErr == nil && sandboxes != nil && len(sandboxes.Data) > 0 {
+						names := make([]string, 0, len(sandboxes.Data))
+						for _, sb := range sandboxes.Data {
+							if sb.Metadata.Name != "" {
+								names = append(names, sb.Metadata.Name)
 							}
 						}
+						if len(names) > 0 {
+							core.Print(fmt.Sprintf("Available sandboxes: %s\n", strings.Join(names, ", ")))
+						}
 					}
-					core.Print(fmt.Sprintf("Create a new sandbox here: https://app.blaxel.ai/%s/global-agentic-network/sandboxes\n", workspace))
-					core.ExitWithError(err)
-				} else {
-					// Other error
-					err := fmt.Errorf("error getting sandbox: %s", response.Status())
-					core.PrintError("Connect", err)
+					core.Print(fmt.Sprintf("Create a new sandbox here: %s/%s/global-agentic-network/sandboxes\n", blaxel.GetAppURL(), workspace))
 					core.ExitWithError(err)
 				}
-			}
-			// Prepare authentication headers based on available credentials
-			authHeaders := make(map[string]string)
-			// Load credentials for the workspace
-			credentials := sdk.LoadCredentials(workspace)
-			if !credentials.IsValid() {
-				err := fmt.Errorf("no valid credentials found. Please run 'bl login' first")
+				err = fmt.Errorf("error getting sandbox: %w", err)
 				core.PrintError("Connect", err)
 				core.ExitWithError(err)
 			}
-			if credentials.APIKey != "" {
-				authHeaders["X-Blaxel-Api-Key"] = credentials.APIKey
-			} else if credentials.AccessToken != "" {
-				authHeaders["Authorization"] = "Bearer " + credentials.AccessToken
-			} else if credentials.ClientCredentials != "" {
-				authHeaders["Authorization"] = "Basic " + credentials.ClientCredentials
+
+			// Build the terminal URL
+			sandboxURL := sbx.Metadata.URL
+			if sandboxURL == "" {
+				sandboxURL = blaxel.BuildSandboxURL(workspace, sandboxName)
 			}
 
-			// Use default URL if none provided
-			if url == "" {
-				url = fmt.Sprintf("%s/%s/sandboxes/%s", core.GetRunURL(), workspace, sandboxName)
-			}
+			// Clear the terminal before connecting
+			fmt.Print("\033[2J\033[H")
 
-			// Create the MCP-based sandbox shell with custom URL
-			shell, err := sandbox.NewSandboxShellWithURL(ctx, workspace, sandboxName, url, authHeaders)
+			// Print connection info
+			core.Print(fmt.Sprintf("Connecting to sandbox '%s'...\n", sandboxName))
+			core.Print("Press Ctrl+D to disconnect\n\n")
+
+			// Create and run terminal client
+			terminalClient, err := connect.NewTerminalClient(sandboxURL, token)
 			if err != nil {
-				err = fmt.Errorf("failed to connect to sandbox: %w", err)
+				core.PrintError("Connect", err)
+				core.ExitWithError(err)
+			}
+			defer terminalClient.Close()
+
+			// Run the terminal session (blocks until exit)
+			if err := terminalClient.Run(ctx); err != nil {
 				core.PrintError("Connect", err)
 				core.ExitWithError(err)
 			}
 
-			// Initialize and run the Bubble Tea program
-			p := tea.NewProgram(shell, tea.WithAltScreen(), tea.WithMouseCellMotion())
-
-			if debug {
-				core.Print("Debug: Starting shell interface...")
-			}
-
-			core.SetInteractiveMode(true)
-			if _, err := p.Run(); err != nil {
-				core.SetInteractiveMode(false)
-				err = fmt.Errorf("failed to run sandbox connection: %w", err)
-				core.PrintError("Connect", err)
-				core.ExitWithError(err)
-			}
-			core.SetInteractiveMode(false)
+			core.Print("\nDisconnected from sandbox.\n")
 		},
 	}
 
-	cmd.Flags().BoolVar(&debug, "debug", false, "Enable debug mode")
-	cmd.Flags().StringVar(&url, "url", "", "Custom WebSocket URL for MCP connection (defaults to wss://run.blaxel.ai/$WORKSPACE/sandboxes/$SANDBOX_NAME)")
 	return cmd
+}
+
+var loadTerminalCredentials = blaxel.LoadCredentials
+
+func sandboxTerminalAuthentication(ctx context.Context) (string, string, error) {
+	workspace := core.GetWorkspace()
+	if workspace == "" {
+		return "", "", fmt.Errorf("no workspace selected. Please run 'bl login' first")
+	}
+	credentials, err := loadTerminalCredentials(workspace)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to load credentials for workspace %q: %w", workspace, err)
+	}
+	if !credentials.IsValid() {
+		return "", "", fmt.Errorf("no valid credentials found. Please run 'bl login %s'", workspace)
+	}
+	token, err := tokenForCredentials(ctx, workspace, credentials)
+	if err != nil {
+		return "", "", err
+	}
+	return workspace, token, nil
 }

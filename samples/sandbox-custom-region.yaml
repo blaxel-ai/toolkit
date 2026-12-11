@@ -6,8 +6,7 @@ metadata:
 spec:
   region: us-pdx-1
   runtime:
-    image: blaxel/prod-base:latest
-    generation: mk3
+    image: blaxel/base-image:latest
     memory: 2048
 ---
 apiVersion: blaxel.ai/v1alpha1
@@ -18,8 +17,7 @@ metadata:
 spec:
   region: eu-lon-1
   runtime:
-    image: blaxel/prod-base:latest
-    generation: mk3
+    image: blaxel/base-image:latest
     memory: 2048
 ---
 apiVersion: blaxel.ai/v1alpha1
@@ -30,6 +28,5 @@ metadata:
 spec:
   region: us-was-1
   runtime:
-    image: blaxel/prod-base:latest
-    generation: mk3
+    image: blaxel/base-image:latest
     memory: 2048
