@@ -46,6 +46,7 @@ type SkillsUpdateState struct {
 	Skip                string            `json:"skip,omitempty"`
 	SkippedSkills       []string          `json:"skippedSkills,omitempty"`
 	Failure             string            `json:"failure,omitempty"`
+	Uninstalled         bool              `json:"uninstalled,omitempty"`
 }
 
 func skillsUpdateStatePath(home string) string {
@@ -103,6 +104,9 @@ func invalidateSkillsBundleRevision(home string, changed []string) error {
 func SkillsUpdateDisabled(state SkillsUpdateState, env func(string) string) string {
 	if SkillsInstallDisabled(env) {
 		return "disabled by BL_INSTALL_SKILLS or CI"
+	}
+	if state.Uninstalled {
+		return "disabled by bl uninstall until bl setup"
 	}
 	if state.AutoUpdate != nil && !*state.AutoUpdate {
 		return "disabled by saved autoupdate preference"
@@ -318,14 +322,38 @@ func SetSkillsAutoUpdate(ctx context.Context, enabled bool) error {
 	if err != nil {
 		return err
 	}
+	return changeSkillsUpdateState(ctx, updater.home, func(state *SkillsUpdateState) {
+		state.AutoUpdate = &enabled
+	})
+}
+
+func HeldByUninstall(home string) bool {
+	state, err := ReadSkillsUpdateState(home)
+	return err == nil && state.Uninstalled
+}
+
+func LiftUninstallHold(ctx context.Context, home string) error {
+	if !HeldByUninstall(home) {
+		return nil
+	}
+	return changeSkillsUpdateState(ctx, home, func(state *SkillsUpdateState) {
+		state.Uninstalled = false
+	})
+}
+
+func changeSkillsUpdateState(ctx context.Context, home string, change func(*SkillsUpdateState)) error {
 	ctx, cancel := context.WithTimeout(ctx, skillsUpdateTimeout)
 	defer cancel()
-	return withSkillsUpdateLock(ctx, updater.home, true, func() error {
-		state, err := ReadSkillsUpdateState(updater.home)
-		if err != nil {
-			return err
-		}
-		state.AutoUpdate = &enabled
-		return WriteSkillsUpdateState(updater.home, state)
+	return withSkillsUpdateLock(ctx, home, true, func() error {
+		return changeLockedSkillsUpdateState(home, change)
 	})
+}
+
+func changeLockedSkillsUpdateState(home string, change func(*SkillsUpdateState)) error {
+	state, err := ReadSkillsUpdateState(home)
+	if err != nil {
+		return err
+	}
+	change(&state)
+	return WriteSkillsUpdateState(home, state)
 }
