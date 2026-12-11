@@ -121,7 +121,10 @@ func APIErrorMessage(apiErr *blaxel.Error) string {
 	if e.retryable != nil && !*e.retryable {
 		out += ": not retryable"
 		if e.code == "QUOTA_EXCEEDED" && e.action == "" {
-			e.action = "reduce usage or request a higher quota"
+			e.action = "make a smaller request, reduce usage or request a higher quota"
+			if status == http.StatusBadRequest {
+				e.action = "request a smaller volume or raise the per-volume limit"
+			}
 		}
 	} else if status == http.StatusTooManyRequests || e.code == "AUTHENTICATION_UNAVAILABLE" || e.retryable != nil {
 		if after := strings.TrimSpace(h.Get("Retry-After")); after != "" {

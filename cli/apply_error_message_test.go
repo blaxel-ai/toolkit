@@ -47,7 +47,7 @@ func TestApplyRetrySignals(t *testing.T) {
 		avoid  string
 	}{
 		{"quota", `{"code":"QUOTA_EXCEEDED","message":"Out of space"}`, "", 1,
-			[]string{"Out of space", "HTTP 429 QUOTA_EXCEEDED", "not retryable", "reduce usage"}, "retry in"},
+			[]string{"Out of space", "HTTP 429 QUOTA_EXCEEDED", "not retryable", "smaller request", "reduce usage"}, "retry in"},
 		{"numeric status", `{"error":"Full","code":429,"error_code":"QUOTA_EXCEEDED"}`, "", 1,
 			[]string{"Full", "429 QUOTA_EXCEEDED", "not retryable"}, "retry in"},
 		{"job queue with legacy quota link", `{"error":"Queue admission limit reached. Upgrade your tier at https://app.blaxel.ai/account/plan-quotas","code":429}`, "", 3,
@@ -102,6 +102,8 @@ func TestApplyErrorAdvice(t *testing.T) {
 		want       []string
 		avoid      string
 	}{
+		{"per-volume limit", 400, `{"error":"Too large","code":400,"error_code":"QUOTA_EXCEEDED"}`, "",
+			[]string{"400 QUOTA_EXCEEDED", "not retryable", "smaller volume"}, "reduce usage"},
 		{"quota action", 400, `{"error":"Too large","code":400,"error_code":"QUOTA_EXCEEDED","action":"Use a smaller volume.","docs_url":"https://docs.blaxel.ai/Security/Quotas"}`, "",
 			[]string{"Too large", "400 QUOTA_EXCEEDED", "not retryable", "Use a smaller volume.", "https://docs.blaxel.ai/Security/Quotas"}, "reduce usage"},
 		{"conflict", 409, `{"code":409,"error_code":"SANDBOX_ALREADY_EXISTS","message":"Already exists","action":"Use another name."}`, "",
