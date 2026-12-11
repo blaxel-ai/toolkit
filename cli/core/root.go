@@ -366,6 +366,7 @@ var rootCmd = &cobra.Command{
 			opts = append(opts, option.WithWorkspace(workspace))
 		}
 
+		opts = append(opts, rotationSafeClientOptions(workspace)...)
 		c, err := blaxel.NewClientFromConfig(workspace, opts...)
 		if err != nil {
 			return fmt.Errorf("failed to create client: %w", err)

@@ -14,6 +14,7 @@ import (
 
 	blaxel "github.com/blaxel-ai/sdk-go"
 	"github.com/blaxel-ai/toolkit/cli/core"
+	"github.com/blaxel-ai/toolkit/cli/credstore"
 	"github.com/charmbracelet/huh"
 )
 
@@ -188,13 +189,22 @@ func SaveDeviceLogin(workspace string, creds blaxel.Credentials) error {
 	if err := validateWorkspace(workspace, creds); err != nil {
 		return fmt.Errorf("error accessing workspace %s : %w", workspace, err)
 	}
-	if err := blaxel.SaveCredentials(workspace, creds); err != nil {
-		return fmt.Errorf("failed to save credentials: %w", err)
+	save := func() error {
+		if err := blaxel.SaveCredentials(workspace, creds); err != nil {
+			return fmt.Errorf("failed to save credentials: %w", err)
+		}
+		if err := blaxel.SetCurrentWorkspace(workspace); err != nil {
+			return fmt.Errorf("failed to set workspace: %w", err)
+		}
+		return nil
 	}
-	if err := blaxel.SetCurrentWorkspace(workspace); err != nil {
-		return fmt.Errorf("failed to set workspace: %w", err)
+	// Hold the login lock so a refresh in another bl process cannot write its
+	// tokens over the new login.
+	store, err := credstore.Default()
+	if err != nil {
+		return save()
 	}
-	return nil
+	return store.Locked(context.Background(), save)
 }
 
 func requestDeviceLogin(ctx context.Context, url string) (DeviceLoginResponse, error) {
