@@ -11,8 +11,11 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/blaxel-ai/toolkit/cli/apiwarning"
 )
 
 var errMCPIncomplete = errors.New("blaxel MCP response ended before the request received a result; the call was not replayed")
@@ -25,6 +28,10 @@ func (e *mcpHTTPError) Error() string {
 	}
 	return fmt.Sprintf("Blaxel MCP answered HTTP %d (the call was not replayed)", e.status)
 }
+
+// bridgeWarnings logs API notices to stderr, the bridge's log channel; stdout
+// carries only JSON-RPC. Every bridge request goes to the pinned API origin.
+var bridgeWarnings = apiwarning.NewReporter(os.Stderr, "bl mcp: Warning: ")
 
 // mcpResponseHeaderTimeout is how long the server may take to start answering.
 // It is a variable so that a test can shorten it.
@@ -46,6 +53,7 @@ func doMCPRequest(client *http.Client, r *http.Request) (*http.Response, error) 
 		client = newMCPHTTPClient()
 	}
 	hardened := *client
+	hardened.Transport = &apiwarning.Transport{Base: client.Transport, Reporter: bridgeWarnings}
 	hardened.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return hardened.Do(r)
 }
