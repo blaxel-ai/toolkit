@@ -2,150 +2,146 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
+	blaxel "github.com/blaxel-ai/sdk-go"
 	"github.com/blaxel-ai/sdk-go/option"
 )
 
-// QuotaExceededCode is the API error code for a workspace quota that is used up.
-// Retrying does not help until resources are freed or the quota is raised.
-const QuotaExceededCode = "QUOTA_EXCEEDED"
-
-// maxErrorBodyPeek bounds how much of a 429 body is read to find its error code.
 const maxErrorBodyPeek = 64 << 10
 
-// NoRetryOnQuotaExceeded stops the SDK from retrying a 429 that IsQuotaExceeded
-// recognizes. The SDK retries every 429, which turns a quota error into
-// extra create calls and a slower failure. A server that already sends
-// x-should-retry keeps the final say.
-func NoRetryOnQuotaExceeded(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-	res, err := next(req)
-	if err != nil || res == nil || res.StatusCode != http.StatusTooManyRequests || res.Body == nil {
-		return res, err
-	}
-	if res.Header.Get("x-should-retry") != "" {
-		return res, err
-	}
-
-	body, readErr := io.ReadAll(io.LimitReader(res.Body, maxErrorBodyPeek))
-	rest := res.Body
-	res.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(body), rest), rest}
-	if readErr != nil {
-		return res, err
-	}
-
-	if IsQuotaExceeded(res.StatusCode, body) {
-		if res.Header == nil {
-			res.Header = http.Header{}
-		}
-		res.Header.Set("x-should-retry", "false")
-	}
-	return res, err
+type errorDetails struct {
+	code, message, action, docs string
+	retryable                   *bool
 }
 
-// APIErrorCode returns the string error code of an API error body. The
-// registered "error_code" wins: generic /v0 bodies keep the HTTP status in
-// "code" ({"error": "...", "code": 429, "error_code": "QUOTA_EXCEEDED"}) and
-// /v1 bodies put it in "details". It then reads a string "code" from the flat
-// shape {"code": "..."} and the gateway envelope {"error": {"code": "..."}}.
-// It returns "" when there is no string code.
-func APIErrorCode(body []byte) string {
-	type codes struct {
-		ErrorCode any `json:"error_code"`
-		Code      any `json:"code"`
-	}
-	var parsed struct {
-		ErrorCode any             `json:"error_code"`
-		Code      any             `json:"code"`
-		Error     json.RawMessage `json:"error"`
-		Details   json.RawMessage `json:"details"`
-	}
-	if json.Unmarshal(body, &parsed) != nil {
+// Read the flat v0 body, gateway envelope and v1 details once. A registered
+// error_code is more specific than a generic code (the HTTP status on v0).
+func readError(body []byte, h http.Header) errorDetails {
+	var root map[string]any
+	_ = json.Unmarshal(body, &root)
+	nested, _ := root["error"].(map[string]any)
+	details, _ := root["details"].(map[string]any)
+	sources := []map[string]any{root, nested, details}
+	field := func(key string) string {
+		for _, src := range sources {
+			if s, ok := src[key].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
 		return ""
 	}
-	// Either may be a string or absent: a failed parse leaves its codes empty.
-	var nested, details codes
-	_ = json.Unmarshal(parsed.Error, &nested)
-	_ = json.Unmarshal(parsed.Details, &details)
-	for _, code := range []any{parsed.ErrorCode, nested.ErrorCode, details.ErrorCode, parsed.Code, nested.Code} {
-		if s, ok := code.(string); ok && s != "" {
-			return s
+	e := errorDetails{
+		code:    cmp.Or(field("error_code"), h.Get("X-Blaxel-Error-Code"), field("code")),
+		message: cmp.Or(field("message"), field("error")),
+		action:  field("action"),
+		docs:    field("docs_url"),
+	}
+	// Match the SDK's explicit header override before consulting the body.
+	if v := h.Get("X-Should-Retry"); v == "true" || v == "false" {
+		retry := v == "true"
+		e.retryable = &retry
+		return e
+	}
+	for _, src := range sources {
+		if retry, ok := src["retryable"].(bool); ok {
+			e.retryable = &retry
+			return e
 		}
 	}
-	return ""
+	if e.code == "QUOTA_EXCEEDED" {
+		retry := false
+		e.retryable = &retry
+	}
+	return e
 }
 
-// plansQuotaPage is linked by every control-plane quota error that still uses
-// the generic {"error": "<message>", "code": 429} body (image storage on
-// builds and deploys, job and volume quotas). The build-backlog refusal links
-// it too, but clears once builds finish.
-const plansQuotaPage = "/account/plan-quotas"
+// RespectRetrySignals lets the SDK keep its normal 429 backoff unless the
+// service explicitly refuses retries or the registered code is a hard quota.
+// An unclassified 429 (including older queue errors) is never classified by prose.
+func RespectRetrySignals(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	res, err := next(req)
+	if err != nil || res == nil || res.StatusCode != http.StatusTooManyRequests {
+		return res, err
+	}
+	if res.Header.Get("X-Should-Retry") != "" {
+		return res, nil
+	}
 
-// buildBacklogText marks the build-backlog 429 from control planes that send
-// it without a code ("Too many image builds are waiting ...").
-const buildBacklogText = "builds are waiting"
-
-// BuildQueueFullCode names the build-backlog 429 on newer control planes.
-const BuildQueueFullCode = "BUILD_QUEUE_FULL"
-
-// AuthenticationUnavailableCode is the 503 the API answers when it cannot check
-// credentials for a moment (a throttled backend). It is retryable, with
-// Retry-After; it is not a credential or permission error.
-const AuthenticationUnavailableCode = "AUTHENTICATION_UNAVAILABLE"
-
-type legacyErrorBody struct {
-	Code      interface{} `json:"code"`
-	Error     interface{} `json:"error"`
-	Retryable *bool       `json:"retryable"`
+	var body []byte
+	if res.Body != nil {
+		rest := res.Body
+		body, err = io.ReadAll(io.LimitReader(rest, maxErrorBodyPeek))
+		res.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), rest), rest}
+		if err != nil {
+			return res, nil
+		}
+	}
+	if retry := readError(body, res.Header).retryable; retry != nil && !*retry {
+		if res.Header == nil {
+			res.Header = make(http.Header)
+		}
+		res.Header.Set("X-Should-Retry", "false")
+	}
+	return res, nil
 }
 
-// IsBuildBacklog reports whether a 429 is the account's build queue being
-// full: BUILD_QUEUE_FULL, or an older numeric-code body that says builds are
-// waiting. It clears once builds finish, so it is retryable.
-func IsBuildBacklog(status int, body []byte) bool {
-	if status != http.StatusTooManyRequests {
-		return false
+// APIErrorMessage uses the same retry decision as the middleware. Prefer the
+// service's next step and link, with short fallbacks for older responses.
+func APIErrorMessage(apiErr *blaxel.Error) string {
+	var h http.Header
+	if apiErr.Response != nil {
+		h = apiErr.Response.Header
 	}
-	if code := APIErrorCode(body); code != "" {
-		return code == BuildQueueFullCode
+	e := readError([]byte(apiErr.RawJSON()), h)
+	status := apiErr.StatusCode
+	if e.message == "" {
+		if status == http.StatusForbidden && e.code == "" {
+			return "HTTP 403 without a JSON error body: check for a firewall or rate limit."
+		}
+		e.message = cmp.Or(http.StatusText(status), "Request failed")
 	}
-	var parsed legacyErrorBody
-	if json.Unmarshal(body, &parsed) != nil {
-		return false
+	if e.code == "" && e.retryable == nil && status != http.StatusTooManyRequests {
+		return e.message
 	}
-	code, _ := parsed.Code.(float64)
-	msg, _ := parsed.Error.(string)
-	return code == http.StatusTooManyRequests && strings.Contains(msg, buildBacklogText)
-}
-
-// IsQuotaExceeded reports whether an error response is a quota error, which no
-// retry fixes until usage drops or the quota is raised. The server's signal
-// wins: a body "retryable" flag, then a string code (QUOTA_EXCEEDED or not).
-// Only an older numeric-code 429 body with neither falls back to its text: a
-// message that links the plan quotas page is a quota, unless it says builds
-// are waiting. Callers that see an x-should-retry header use that instead.
-func IsQuotaExceeded(status int, body []byte) bool {
-	if code := APIErrorCode(body); code != "" {
-		return code == QuotaExceededCode
+	label := strconv.Itoa(status)
+	if e.code != "" {
+		label += " " + e.code
 	}
-	if status != http.StatusTooManyRequests {
-		return false
+	out := fmt.Sprintf("%s (HTTP %s)", e.message, label)
+	if e.retryable != nil && !*e.retryable {
+		out += ": not retryable"
+		if e.code == "QUOTA_EXCEEDED" && e.action == "" {
+			e.action = "reduce usage or request a higher quota"
+		}
+	} else if status == http.StatusTooManyRequests || e.code == "AUTHENTICATION_UNAVAILABLE" || e.retryable != nil {
+		if after := strings.TrimSpace(h.Get("Retry-After")); after != "" {
+			if seconds, err := strconv.Atoi(after); err == nil && seconds >= 0 {
+				out += fmt.Sprintf(": retry in %ds", seconds)
+			} else {
+				out += ": retry after " + after
+			}
+		} else if e.action == "" {
+			out += ": retry in a few seconds"
+		}
 	}
-	var parsed legacyErrorBody
-	if json.Unmarshal(body, &parsed) != nil {
-		return false
+	if e.code == "REQUEST_BLOCKED" && e.action == "" {
+		e.action = "send a User-Agent header and slow down"
 	}
-	if parsed.Retryable != nil {
-		return !*parsed.Retryable
+	if e.action != "" {
+		out += ": " + e.action
 	}
-	code, _ := parsed.Code.(float64)
-	msg, _ := parsed.Error.(string)
-	return code == http.StatusTooManyRequests && strings.Contains(msg, plansQuotaPage) &&
-		!strings.Contains(msg, buildBacklogText)
+	if e.docs != "" && !strings.Contains(out, e.docs) {
+		out += " " + e.docs
+	}
+	return out
 }
