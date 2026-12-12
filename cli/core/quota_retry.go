@@ -62,12 +62,19 @@ func readError(body []byte, h http.Header) errorDetails {
 	return e
 }
 
-// RespectRetrySignals lets the SDK keep its normal 429 backoff unless the
-// service explicitly refuses retries or the registered code is a hard quota.
-// An unclassified 429 (including older queue errors) is never classified by prose.
+// sdkRetriesStatus mirrors the statuses sdk-go retries by default.
+func sdkRetriesStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusConflict ||
+		status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+}
+
+// RespectRetrySignals lets the SDK keep its normal backoff unless the service
+// explicitly refuses retries or the registered code is a hard quota. It covers
+// every status the SDK retries, so the printed advice and the behavior agree.
+// An unclassified error (including older queue errors) is never classified by prose.
 func RespectRetrySignals(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
 	res, err := next(req)
-	if err != nil || res == nil || res.StatusCode != http.StatusTooManyRequests {
+	if err != nil || res == nil || !sdkRetriesStatus(res.StatusCode) {
 		return res, err
 	}
 	if res.Header.Get("X-Should-Retry") != "" {
@@ -94,6 +101,19 @@ func RespectRetrySignals(req *http.Request, next option.MiddlewareNext) (*http.R
 	}
 	return res, nil
 }
+
+// NoRetryOnConflict stops the SDK from retrying a 409 for callers that handle
+// the conflict themselves, such as a create that falls back to an update.
+var NoRetryOnConflict = option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	res, err := next(req)
+	if err == nil && res != nil && res.StatusCode == http.StatusConflict {
+		if res.Header == nil {
+			res.Header = make(http.Header)
+		}
+		res.Header.Set("X-Should-Retry", "false")
+	}
+	return res, err
+})
 
 // APIErrorMessage uses the same retry decision as the middleware. Prefer the
 // service's next step and link, with short fallbacks for older responses.

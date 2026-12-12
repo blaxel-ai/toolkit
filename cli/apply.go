@@ -387,7 +387,7 @@ type handleResourceOperationResult struct {
 // handleResourceOperation handles put or post operations for a resource.
 // parentName is used for nested resources (e.g., sandbox name for Preview).
 // metadata is the full metadata map from the YAML, used to resolve path fields for deeply nested resources.
-func handleResourceOperation(resource *core.Resource, name string, resourceObject interface{}, operation string, parentName string, metadata map[string]interface{}) (*handleResourceOperationResult, error) {
+func handleResourceOperation(resource *core.Resource, name string, resourceObject interface{}, operation string, parentName string, metadata map[string]interface{}, extra ...option.RequestOption) (*handleResourceOperationResult, error) {
 	ctx := context.Background()
 
 	if resource.Put == nil && operation == "put" {
@@ -435,6 +435,7 @@ func handleResourceOperation(resource *core.Resource, name string, resourceObjec
 	// These fields are silently dropped during setBodyFieldsFromJSON, so we
 	// re-inject them via WithJSONSet which patches the serialized JSON body.
 	opts = append(opts, preserveExtraRuntimeFields(resourceJson)...)
+	opts = append(opts, extra...)
 
 	// Get function signature information
 	funcType := fn.Type()
@@ -793,10 +794,11 @@ func extractMetadataURL(response interface{}) string {
 }
 
 // PostThenPutFn tries POST first, then falls back to PUT on 409 (conflict).
-// Used for sandboxes where creating first is preferred over updating.
+// Used for sandboxes where creating first is preferred over updating. A 409 is
+// not retried: it means the resource exists, so the PUT is the next step.
 func PostThenPutFn(resource *core.Resource, resourceName string, name string, resourceObject interface{}, parentName string, metadata map[string]interface{}) *ResourceOperationResult {
 	formattedError := fmt.Sprintf("Resource %s:%s error: ", resourceName, name)
-	opResult, err := handleResourceOperation(resource, name, resourceObject, "post", parentName, metadata)
+	opResult, err := handleResourceOperation(resource, name, resourceObject, "post", parentName, metadata, core.NoRetryOnConflict)
 	if err != nil {
 		var apiErr *blaxel.Error
 		if ok := isBlaxelError(err, &apiErr); ok {

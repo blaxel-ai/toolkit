@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -40,39 +42,46 @@ func createSandboxAgainst(t *testing.T, maxRetries int, handler http.HandlerFunc
 func TestApplyRetrySignals(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
+		status int
 		body   string
 		header string
 		calls  int32
 		want   []string
 		avoid  string
 	}{
-		{"quota", `{"code":"QUOTA_EXCEEDED","message":"Out of space"}`, "", 1,
+		{"quota", 429, `{"code":"QUOTA_EXCEEDED","message":"Out of space"}`, "", 1,
 			[]string{"Out of space", "HTTP 429 QUOTA_EXCEEDED", "not retryable", "smaller request", "reduce usage"}, "retry in"},
-		{"numeric status", `{"error":"Full","code":429,"error_code":"QUOTA_EXCEEDED"}`, "", 1,
+		{"numeric status", 429, `{"error":"Full","code":429,"error_code":"QUOTA_EXCEEDED"}`, "", 1,
 			[]string{"Full", "429 QUOTA_EXCEEDED", "not retryable"}, "retry in"},
-		{"job queue with legacy quota link", `{"error":"Queue admission limit reached. Upgrade your tier at https://app.blaxel.ai/account/plan-quotas","code":429}`, "", 3,
+		{"job queue with legacy quota link", 429, `{"error":"Queue admission limit reached. Upgrade your tier at https://app.blaxel.ai/account/plan-quotas","code":429}`, "", 3,
 			[]string{"Queue admission", "retry in 7s"}, "not retryable"},
-		{"job queue", `{"error":"Full","code":429,"error_code":"JOB_CAPACITY_EXCEEDED","retryable":true}`, "", 3,
+		{"job queue", 429, `{"error":"Full","code":429,"error_code":"JOB_CAPACITY_EXCEEDED","retryable":true}`, "", 3,
 			[]string{"429 JOB_CAPACITY_EXCEEDED", "retry in 7s"}, "not retryable"},
-		{"build queue", `{"error":{"code":"BUILD_QUEUE_FULL","message":"Builds waiting"}}`, "", 3,
+		{"build queue", 429, `{"error":{"code":"BUILD_QUEUE_FULL","message":"Builds waiting"}}`, "", 3,
 			[]string{"Builds waiting", "BUILD_QUEUE_FULL", "retry in 7s"}, "quota"},
-		{"v1 details", `{"code":"RESOURCE_EXHAUSTED","message":"Limit","details":{"error_code":"QUOTA_EXCEEDED"}}`, "", 1,
+		{"v1 details", 429, `{"code":"RESOURCE_EXHAUSTED","message":"Limit","details":{"error_code":"QUOTA_EXCEEDED"}}`, "", 1,
 			[]string{"QUOTA_EXCEEDED", "not retryable"}, "RESOURCE_EXHAUSTED"},
-		{"nonretryable rate limit", `{"code":"WORKSPACE_RATE_LIMIT_EXCEEDED","message":"Wait","retryable":false}`, "", 1,
+		{"nonretryable rate limit", 429, `{"code":"WORKSPACE_RATE_LIMIT_EXCEEDED","message":"Wait","retryable":false}`, "", 1,
 			[]string{"WORKSPACE_RATE_LIMIT_EXCEEDED", "not retryable"}, "retry in"},
-		{"body overrides quota", `{"code":"QUOTA_EXCEEDED","message":"Busy","retryable":true}`, "", 3,
+		{"body overrides quota", 429, `{"code":"QUOTA_EXCEEDED","message":"Busy","retryable":true}`, "", 3,
 			[]string{"QUOTA_EXCEEDED", "retry in 7s"}, "not retryable"},
-		{"header overrides quota and body", `{"code":"QUOTA_EXCEEDED","message":"Busy","retryable":false}`, "true", 3,
+		{"header overrides quota and body", 429, `{"code":"QUOTA_EXCEEDED","message":"Busy","retryable":false}`, "true", 3,
 			[]string{"Busy", "QUOTA_EXCEEDED", "retry in 7s"}, "not retryable"},
-		{"region rate limit", `{"error":"Too many operations are in progress in this region.","code":429,"error_code":"REGION_RATE_LIMIT_EXCEEDED","retryable":true}`, "", 3,
+		{"region rate limit", 429, `{"error":"Too many operations are in progress in this region.","code":429,"error_code":"REGION_RATE_LIMIT_EXCEEDED","retryable":true}`, "", 3,
 			[]string{"in this region", "429 REGION_RATE_LIMIT_EXCEEDED", "retry in 7s"}, "not retryable"},
-		{"region rate limit without a body signal", `{"error":"Too many operations are in progress in this region.","code":429,"error_code":"REGION_RATE_LIMIT_EXCEEDED"}`, "", 3,
+		{"region rate limit without a body signal", 429, `{"error":"Too many operations are in progress in this region.","code":429,"error_code":"REGION_RATE_LIMIT_EXCEEDED"}`, "", 3,
 			[]string{"429 REGION_RATE_LIMIT_EXCEEDED", "retry in 7s"}, "not retryable"},
-		{"header prevents retry", `{"code":"RATE_LIMIT_EXCEEDED","message":"Limit","retryable":true}`, "false", 1,
+		{"header prevents retry", 429, `{"code":"RATE_LIMIT_EXCEEDED","message":"Limit","retryable":true}`, "false", 1,
 			[]string{"RATE_LIMIT_EXCEEDED", "not retryable"}, "retry in"},
-		{"gateway refuses retry", `{"error":{"code":"RATE_LIMIT_EXCEEDED","message":"Wait","retryable":false}}`, "", 1,
+		{"gateway refuses retry", 429, `{"error":{"code":"RATE_LIMIT_EXCEEDED","message":"Wait","retryable":false}}`, "", 1,
 			[]string{"Wait", "not retryable"}, "retry in"},
-		{"unknown error", `{"code":429,"error":"Busy"}`, "", 3,
+		{"existing sandbox", 409, `{"code":409,"error_code":"SANDBOX_ALREADY_EXISTS","message":"Already exists","retryable":false}`, "", 1,
+			[]string{"409 SANDBOX_ALREADY_EXISTS", "not retryable"}, "retry in"},
+		{"nonretryable outage", 503, `{"code":"SERVICE_UNAVAILABLE","message":"Down","retryable":false}`, "", 1,
+			[]string{"503 SERVICE_UNAVAILABLE", "not retryable"}, "retry in"},
+		{"retryable outage", 503, `{"code":"SERVICE_UNAVAILABLE","message":"Down","retryable":true}`, "", 3,
+			[]string{"503 SERVICE_UNAVAILABLE", "retry in 7s"}, "not retryable"},
+		{"unknown error", 429, `{"code":429,"error":"Busy"}`, "", 3,
 			[]string{"Busy", "HTTP 429", "retry in 7s"}, "quota"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,7 +92,7 @@ func TestApplyRetrySignals(t *testing.T) {
 				if tc.header != "" {
 					w.Header().Set("X-Should-Retry", tc.header)
 				}
-				w.WriteHeader(http.StatusTooManyRequests)
+				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
 			})
 			require.Error(t, err)
@@ -95,6 +104,52 @@ func TestApplyRetrySignals(t *testing.T) {
 			assert.NotContains(t, msg, tc.avoid)
 		})
 	}
+}
+
+// An existing sandbox answers the create with a plain 409: apply must go
+// straight to the update instead of retrying the create.
+func TestApplySandboxConflictGoesStraightToUpdate(t *testing.T) {
+	var resource *core.Resource
+	for _, r := range core.GetResources() {
+		if r.Kind == "Sandbox" {
+			resource = r
+			break
+		}
+	}
+	require.NotNil(t, resource)
+	previous := *resource
+	t.Cleanup(func() { *resource = previous })
+	calls := map[string]int{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls[r.Method]++
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After-Ms", "1")
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":409,"error_code":"SANDBOX_ALREADY_EXISTS","message":"Already exists"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"metadata":{"name":"sbx"}}`))
+	}))
+	defer server.Close()
+	client := blaxel.NewClient(option.WithBaseURL(server.URL), option.WithAPIKey("test"),
+		option.WithMaxRetries(2), option.WithMiddleware(core.RespectRetrySignals))
+	resource.Post = client.Sandboxes.New
+	resource.Put = client.Sandboxes.Update
+	path := filepath.Join(t.TempDir(), "sandbox.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`apiVersion: blaxel.ai/v1alpha1
+kind: Sandbox
+metadata:
+  name: sbx
+spec:
+  runtime:
+    image: blaxel/base-image:latest
+    memory: 2048
+  region: us-was-1
+`), 0600))
+	_, err := Apply(path)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{http.MethodPost: 1, http.MethodPut: 1}, calls)
 }
 
 func TestApplyErrorAdvice(t *testing.T) {
