@@ -81,36 +81,45 @@ func RespectRetrySignals(req *http.Request, next option.MiddlewareNext) (*http.R
 		return res, nil
 	}
 
-	var body []byte
-	if res.Body != nil {
-		rest := res.Body
-		body, err = io.ReadAll(io.LimitReader(rest, maxErrorBodyPeek))
-		res.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(bytes.NewReader(body), rest), rest}
-		if err != nil {
-			return res, nil
-		}
-	}
-	if retry := readError(body, res.Header).retryable; retry != nil && !*retry {
-		if res.Header == nil {
-			res.Header = make(http.Header)
-		}
-		res.Header.Set("X-Should-Retry", "false")
+	if retry := readError(peekBody(res), res.Header).retryable; retry != nil && !*retry {
+		refuseRetry(res)
 	}
 	return res, nil
 }
 
+// peekBody reads the start of the error body and puts it back for the SDK.
+func peekBody(res *http.Response) []byte {
+	if res.Body == nil {
+		return nil
+	}
+	rest := res.Body
+	body, err := io.ReadAll(io.LimitReader(rest, maxErrorBodyPeek))
+	res.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), rest), rest}
+	if err != nil {
+		return nil
+	}
+	return body
+}
+
+func refuseRetry(res *http.Response) {
+	if res.Header == nil {
+		res.Header = make(http.Header)
+	}
+	res.Header.Set("X-Should-Retry", "false")
+}
+
 // NoRetryOnConflict stops the SDK from retrying a 409 for callers that handle
 // the conflict themselves, such as a create that falls back to an update.
+// A 409 the server marks retryable (X-Should-Retry or body retryable: true,
+// e.g. a create or delete still in flight) keeps the SDK's retries.
 var NoRetryOnConflict = option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
 	res, err := next(req)
-	if err == nil && res != nil && res.StatusCode == http.StatusConflict {
-		if res.Header == nil {
-			res.Header = make(http.Header)
-		}
-		res.Header.Set("X-Should-Retry", "false")
+	if err == nil && res != nil && res.StatusCode == http.StatusConflict &&
+		readError(peekBody(res), res.Header).retryable == nil {
+		refuseRetry(res)
 	}
 	return res, err
 })

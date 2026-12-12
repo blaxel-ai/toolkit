@@ -109,6 +109,20 @@ func TestApplyRetrySignals(t *testing.T) {
 // An existing sandbox answers the create with a plain 409: apply must go
 // straight to the update instead of retrying the create.
 func TestApplySandboxConflictGoesStraightToUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		body  string
+		posts int
+	}{
+		{"exists", `{"code":409,"error_code":"SANDBOX_ALREADY_EXISTS","message":"Already exists"}`, 1},
+		// A conflict the server marks retryable (create or delete in flight) keeps the SDK's retries.
+		{"in flight", `{"code":409,"error_code":"SANDBOX_BUSY","message":"Busy","retryable":true}`, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) { applyConflict(t, tc.body, tc.posts) })
+	}
+}
+
+func applyConflict(t *testing.T, conflictBody string, posts int) {
 	var resource *core.Resource
 	for _, r := range core.GetResources() {
 		if r.Kind == "Sandbox" {
@@ -126,7 +140,7 @@ func TestApplySandboxConflictGoesStraightToUpdate(t *testing.T) {
 		w.Header().Set("Retry-After-Ms", "1")
 		if r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"code":409,"error_code":"SANDBOX_ALREADY_EXISTS","message":"Already exists"}`))
+			_, _ = w.Write([]byte(conflictBody))
 			return
 		}
 		_, _ = w.Write([]byte(`{"metadata":{"name":"sbx"}}`))
@@ -149,7 +163,7 @@ spec:
 `), 0600))
 	_, err := Apply(path)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]int{http.MethodPost: 1, http.MethodPut: 1}, calls)
+	assert.Equal(t, map[string]int{http.MethodPost: posts, http.MethodPut: 1}, calls)
 }
 
 func TestApplyErrorAdvice(t *testing.T) {
