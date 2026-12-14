@@ -29,6 +29,8 @@ workflows:
         - 'actions/checkout@v6.1.0'
         - 'actions/setup-go@v6.5.0'
         - 'actions/setup-node@v4.4.0'
+    '.github/workflows/verify-actions-lock.yml':
+        - 'actions/checkout@v6.1.0'
     '.github/workflows/windows-cli-e2e.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/setup-go@v6.5.0'

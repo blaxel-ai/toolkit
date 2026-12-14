@@ -145,6 +145,7 @@ go run . docs -o /tmp/bldocs && cat /tmp/bldocs/bl_<command>.md
 - Only fix `interface{} → any` (and similar nits) in files you actually changed,
   not pre-existing code in unrelated files.
 - Keep tests next to the code as `*_test.go`. Add a unit test for new code paths.
+- After adding a workflow or changing a `uses:` line in `.github/`, run `gh actions-lock` (install: `gh extension install github/gh-actions-lock`) and commit `.github/workflows/actions.lock`. The `Verify actions lockfile` check fails the PR otherwise.
 
 ## Agent skills
 
