@@ -801,6 +801,9 @@ func setupSummary(options setupOptions, plan setupPlan, chosen map[string]bool, 
 	if len(summary.Lines) > 0 && len(agents) > 0 {
 		summary.Next = append(summary.Next, [2]string{"Restart your agents", `and ask: "Create a Blaxel sandbox"`})
 	}
+	if len(summary.Lines) > 0 && len(agents) > 0 || chosen["skills"] {
+		summary.Next = append(summary.Next, [2]string{"bl uninstall", "undo this setup"})
+	}
 	if summary.Problems > 0 {
 		summary.Next = append(summary.Next, [2]string{"bl setup", "try again"})
 	}
