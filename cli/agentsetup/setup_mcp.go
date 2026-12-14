@@ -151,8 +151,7 @@ func ClassifyMCPEntry(e MCPEnv, server MCPServer, entry map[string]any) MCPEntry
 		return MCPEntryCustom
 	}
 	if command, args := EntryCommand(entry); command != "" {
-		name := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.ReplaceAll(command, `\`, "/"))), ".exe")
-		if (name != "bl" && name != "blaxel") || len(args) != 1 || args[0] != "mcp" {
+		if !blCommand(command) || len(args) != 1 || args[0] != "mcp" {
 			return MCPEntryCustom
 		}
 		for key, value := range entry {
@@ -225,6 +224,11 @@ func EntryCommand(entry map[string]any) (string, []string) {
 	return parts[0], parts[1:]
 }
 
+func blCommand(command string) bool {
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.ReplaceAll(command, `\`, "/"))), ".exe")
+	return name == "bl" || name == "blaxel"
+}
+
 // MCPTarget knows how to add an MCP server to one coding agent.
 type MCPTarget struct {
 	// File is the configuration file setup edits, shown in messages.
@@ -232,7 +236,9 @@ type MCPTarget struct {
 	// Entry returns the configured server with that name, or nil.
 	Entry func(e MCPEnv, name string) map[string]any
 	// write adds the server, replacing the existing entry when replace is set.
-	write func(ctx context.Context, e MCPEnv, server MCPServer, replace bool) error
+	write     func(ctx context.Context, e MCPEnv, server MCPServer, replace bool) error
+	remove    func(ctx context.Context, e MCPEnv, name string) error
+	removable func(e MCPEnv, name string) bool
 	// hasPlugin reports whether the Blaxel plugin is installed in this agent,
 	// and pluginDirs where its files are.
 	hasPlugin  func(MCPEnv) bool
@@ -271,6 +277,10 @@ func (t MCPTarget) PluginServes(e MCPEnv) bool {
 
 // Takes reports whether the target can run the server.
 func (t MCPTarget) Takes(server MCPServer) bool { return server.local() || !t.localOnly }
+
+func (t MCPTarget) removes(e MCPEnv, name string) bool {
+	return t.removable == nil || t.removable(e, name)
+}
 
 type mcpChange int
 
@@ -393,6 +403,9 @@ func jsonServerTarget(file func(MCPEnv) string, container string, entry func(MCP
 			_, err := upsertJSONConfig(file(e), container, server.Name, entry(server), replace)
 			return err
 		},
+		remove: func(_ context.Context, e MCPEnv, name string) error {
+			return removeJSONConfigEntry(file(e), container, name)
+		},
 	}
 }
 
@@ -424,6 +437,7 @@ var MCPTargets = map[string]MCPTarget{
 			return jsonConfigEntry(claudeConfigFile(e), "mcpServers", name)
 		},
 		write:     writeClaudeMCPServer,
+		remove:    removeClaudeMCPServer,
 		hasPlugin: func(e MCPEnv) bool { return len(installedClaudePlugins(e)) > 0 },
 		pluginDirs: func(e MCPEnv) []string {
 			var dirs []string
@@ -458,6 +472,17 @@ var MCPTargets = map[string]MCPTarget{
 			}
 			_, err := appendCodexMCPServer(codexConfigFile(e), server)
 			return err
+		},
+		remove: func(_ context.Context, e MCPEnv, name string) error {
+			return removeCodexMCPServer(codexConfigFile(e), name)
+		},
+		removable: func(e MCPEnv, name string) bool {
+			data, err := os.ReadFile(codexConfigFile(e))
+			if err != nil {
+				return false
+			}
+			_, err = codexConfigWithout(data, name)
+			return err == nil
 		},
 		hasPlugin: func(e MCPEnv) bool {
 			var config struct {
@@ -571,17 +596,7 @@ func codexConfigFile(e MCPEnv) string {
 func writeClaudeMCPServer(ctx context.Context, e MCPEnv, server MCPServer, replace bool) error {
 	file := claudeConfigFile(e)
 	_, _, readErr := readJSONConfig(file)
-	claude, err := e.LookPath("claude")
-	if err != nil {
-		// Only fixed home locations: never run a binary from a directory an
-		// environment variable such as CLAUDE_CONFIG_DIR selects.
-		for _, candidate := range []string{filepath.Join(e.Home, ".local", "bin", "claude"), filepath.Join(e.Home, ".claude", "local", "claude")} {
-			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
-				claude, err = candidate, nil
-				break
-			}
-		}
-	}
+	claude, err := claudeCommand(e)
 	if err != nil {
 		if readErr != nil {
 			return readErr
@@ -620,6 +635,34 @@ func writeClaudeMCPServer(ctx context.Context, e MCPEnv, server MCPServer, repla
 			return errMCPServerExists
 		}
 		return fmt.Errorf("claude mcp add: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func claudeCommand(e MCPEnv) (string, error) {
+	claude, err := e.LookPath("claude")
+	if err == nil {
+		return claude, nil
+	}
+	// Only fixed home locations: never run a binary from a directory an
+	// environment variable such as CLAUDE_CONFIG_DIR selects.
+	for _, candidate := range []string{filepath.Join(e.Home, ".local", "bin", "claude"), filepath.Join(e.Home, ".claude", "local", "claude")} {
+		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", err
+}
+
+func removeClaudeMCPServer(ctx context.Context, e MCPEnv, name string) error {
+	claude, err := claudeCommand(e)
+	if err != nil {
+		return removeJSONConfigEntry(claudeConfigFile(e), "mcpServers", name)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if output, err := e.Run(ctx, claude, "mcp", "remove", "--scope", "user", name); err != nil {
+		return fmt.Errorf("claude mcp remove: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
 }
@@ -692,22 +735,8 @@ func replaceCodexMCPServer(file string, server MCPServer) error {
 	if err != nil {
 		return err
 	}
-	header := regexp.MustCompile(`^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*("?)` + regexp.QuoteMeta(server.Name) + `("?)[ \t]*\][ \t]*(#.*)?$`)
 	lines := strings.SplitAfter(string(data), "\n")
-	start, end := -1, len(lines)
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if start < 0 {
-			if header.MatchString(strings.TrimRight(line, "\r\n")) {
-				start = i
-			}
-			continue
-		}
-		if strings.HasPrefix(trimmed, "[") {
-			end = i
-			break
-		}
-	}
+	start, end := codexServerTableLines(lines, server.Name)
 	if start < 0 {
 		// An inline table or dotted keys: not a layout to rewrite line by line.
 		return errMCPServerExists
@@ -716,12 +745,7 @@ func replaceCodexMCPServer(file string, server MCPServer) error {
 	if err != nil {
 		return err
 	}
-	// Keep the blank lines that separated the table from the next one.
-	trailing := ""
-	for i := end - 1; i > start && strings.TrimSpace(lines[i]) == ""; i-- {
-		trailing += lines[i]
-	}
-	updated := strings.Join(lines[:start], "") + table + trailing + strings.Join(lines[end:], "")
+	updated := strings.Join(lines[:start], "") + table + strings.Join(lines[end:], "")
 	var config struct {
 		MCPServers map[string]map[string]any `toml:"mcp_servers"`
 	}
@@ -732,6 +756,66 @@ func replaceCodexMCPServer(file string, server MCPServer) error {
 		return fmt.Errorf("cannot replace the [mcp_servers.%s] table", server.Name)
 	}
 	return writeConfigFile(file, []byte(updated))
+}
+
+func codexServerTableLines(lines []string, name string) (start, end int) {
+	header := regexp.MustCompile(`^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*("?)` + regexp.QuoteMeta(name) + `("?)[ \t]*\][ \t]*(#.*)?$`)
+	start, end = -1, -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if start < 0 {
+			if header.MatchString(strings.TrimRight(line, "\r\n")) {
+				start, end = i, i+1
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			break
+		}
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			end = i + 1
+		}
+	}
+	return start, end
+}
+
+func removeCodexMCPServer(file, name string) error {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	updated, err := codexConfigWithout(data, name)
+	if err != nil {
+		return err
+	}
+	return writeConfigFile(file, []byte(updated))
+}
+
+func codexConfigWithout(data []byte, name string) (string, error) {
+	lines := strings.SplitAfter(string(data), "\n")
+	start, end := codexServerTableLines(lines, name)
+	if start < 0 {
+		return "", fmt.Errorf("%s is not an [mcp_servers.%s] table; remove it yourself", name, name)
+	}
+	for end < len(lines) && strings.TrimSpace(lines[end]) == "" {
+		end++
+	}
+	if end == len(lines) {
+		for start > 0 && strings.TrimSpace(lines[start-1]) == "" {
+			start--
+		}
+	}
+	updated := strings.Join(lines[:start], "") + strings.Join(lines[end:], "")
+	var config struct {
+		MCPServers map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(updated, &config); err != nil {
+		return "", fmt.Errorf("cannot remove the [mcp_servers.%s] table: %w", name, err)
+	}
+	if _, ok := config.MCPServers[name]; ok {
+		return "", fmt.Errorf("cannot remove the [mcp_servers.%s] table: more of it is set elsewhere", name)
+	}
+	return updated, nil
 }
 
 var codexInlineMCPServers = regexp.MustCompile(`(?m)^[ \t]*(mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=`)
@@ -876,6 +960,67 @@ func upsertJSONConfig(file, container, name string, entry any, replace bool) (bo
 		return false, err
 	}
 	return true, writeConfigFile(file, updated)
+}
+
+func removeJSONConfigEntry(file, container, name string) error {
+	_, members, err := readJSONConfig(file)
+	if err != nil {
+		return err
+	}
+	members, removed, err := removeJSONServer(members, container, name)
+	if err != nil || !removed {
+		return err
+	}
+	return writeJSONConfig(file, members)
+}
+
+func removeJSONServer(members []jsonMember, container, name string) ([]jsonMember, bool, error) {
+	index := findJSONMember(members, container)
+	if index < 0 {
+		return members, false, nil
+	}
+	servers, err := parseJSONObject(members[index].value)
+	if err != nil {
+		return nil, false, fmt.Errorf("%q is not a JSON object: %w", container, err)
+	}
+	existing := findJSONMember(servers, name)
+	if existing < 0 {
+		return members, false, nil
+	}
+	encoded, err := encodeJSONObject(slices.Delete(servers, existing, existing+1))
+	if err != nil {
+		return nil, false, err
+	}
+	members[index].value = encoded
+	return members, true, nil
+}
+
+func writeJSONConfig(file string, members []jsonMember) error {
+	data, err := encodeJSONObject(members)
+	if err != nil {
+		return err
+	}
+	return writeConfigFile(file, data)
+}
+
+func emptyJSONObject(data []byte) bool {
+	members, err := parseJSONObject(data)
+	if err != nil {
+		return false
+	}
+	for _, member := range members {
+		if !emptyJSONObject(member.value) {
+			return false
+		}
+	}
+	return true
+}
+
+func removeConfigFile(file string, empty []byte) error {
+	if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() {
+		return os.Remove(file)
+	}
+	return writeConfigFile(file, empty)
 }
 
 func mergeJSONServer(members []jsonMember, container, name string, entry any, replace bool) ([]byte, bool, error) {

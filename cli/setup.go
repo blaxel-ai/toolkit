@@ -90,7 +90,9 @@ Events, properties and opt-outs: ` + core.UsageDisclosureURL + `
 Setup only adds what is missing, and it is safe to run again after
 installing another agent. MCP server entries you configured yourself are left
 unchanged; the hosted blaxel server added by earlier versions is switched to
-bl mcp. A blaxel server that the Blaxel plugin provides is left to the plugin.`,
+bl mcp. A blaxel server that the Blaxel plugin provides is left to the plugin.
+bl uninstall removes what setup added; CLI upgrades and the install scripts
+then leave the skills and MCP servers out until you run bl setup again.`,
 		Example: `  # See what setup found, then press Enter to install
   bl setup
 
@@ -517,6 +519,7 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 		Tasks:    func(chosen map[string]bool) []ui.Task { return setupTasks(options, plan, chosen, outcome) },
 	}
 	var chosen map[string]bool
+	var restored bool
 	setup.Summary = func(results map[string]ui.Result) ui.Summary {
 		chosen = map[string]bool{}
 		for _, item := range setup.Items {
@@ -530,12 +533,19 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 			ids = append(ids, id)
 		}
 		slices.Sort(ids)
+		failed := func(id string) bool {
+			err := results[id].Err
+			return err != nil && !errors.Is(err, ui.ErrSkipped)
+		}
 		for _, id := range ids {
-			if err := results[id].Err; err != nil && !errors.Is(err, ui.ErrSkipped) {
-				taskErr = err
+			if failed(id) {
+				taskErr = results[id].Err
 				break
 			}
 		}
+		restored = (chosen["skills"] || chosen["mcp"] || chosen["docs"]) && !failed("skills") && !slices.ContainsFunc(ids, func(id string) bool {
+			return strings.HasPrefix(id, "mcp:") && failed(id)
+		})
 		return setupSummary(options, plan, chosen, results, outcome)
 	}
 	summary, err := setup.Run(ctx, ui.Options{Out: options.out, Interactive: options.interactive && !options.yes, Yes: options.interactive && options.yes})
@@ -546,6 +556,11 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 	}
 	if err != nil {
 		return err
+	}
+	if restored {
+		if err := agentsetup.LiftUninstallHold(ctx, options.home); err != nil {
+			_, _ = fmt.Fprintf(options.out, "  Could not turn automatic updates back on: %v\n", err)
+		}
 	}
 	if summary.Problems > 0 {
 		return setupProblems(summary.Problems)
@@ -852,6 +867,9 @@ func runSetupRefresh(ctx context.Context, options setupOptions) {
 	skills, mcp := automaticSetupOffers(options.env)
 	if state, err := agentsetup.ReadSkillsUpdateState(options.home); err != nil || agentsetup.SkillsUpdateDisabled(state, options.env) != "" {
 		skills = false
+	}
+	if agentsetup.HeldByUninstall(options.home) {
+		mcp = false
 	}
 	skills = skills && !options.skipSkills
 	mcp = mcp && !options.skipMCP
