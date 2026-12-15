@@ -217,17 +217,6 @@ func (m *model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			m.start()
 			return m, m.waitForEvent()
-		case "y", "Y":
-			if m.setup.asking() {
-				m.start()
-				return m, m.waitForEvent()
-			}
-		case "n", "N":
-			if m.setup.asking() {
-				m.setup.decline()
-				m.start()
-				return m, m.waitForEvent()
-			}
 		}
 	case running:
 		if m.choice != nil {
@@ -349,7 +338,7 @@ func gridColumns(items []*Item, width int) (columns, cell int) {
 	for _, item := range items {
 		label = max(label, lipgloss.Width(item.Label))
 	}
-	cell = label + 6 // pointer, marker, space, gap
+	cell = label + markerWidth + 5 // pointer, marker, space, gap
 	columns = min(width/cell, 4)
 	if columns < 2 {
 		return 0, 0
@@ -400,9 +389,6 @@ func (m *model) screen(width int) (body []string, anchor int, pinned []string) {
 			button = m.st.button.Render(m.action())
 		}
 		pinned = []string{center(button, width)}
-		if m.setup.asking() {
-			pinned = append([]string{center(m.st.title.Render(m.setup.Question)+" "+m.st.muted.Render("[Y/n]"), width)}, pinned...)
-		}
 		return body, anchor, pinned
 	case running:
 		body, anchor = m.runningLines(width)
@@ -567,18 +553,20 @@ func (m *model) itemLine(item *Item, focused bool, width int) string {
 	return pointer + marker + " " + padRight(label, labelWidth) + " " + m.st.muted.Render(truncate(item.Detail, width-labelWidth-5))
 }
 
+// marker is an item's switch, yes or no, or a check for what is already
+// done. All three have the same width, so labels line up.
 func (m *model) marker(item *Item, focused bool) (marker, label string) {
 	switch {
 	case item.Done != "":
-		return m.st.ok.Render(m.glyph.ok), m.st.muted.Render(item.Label)
+		return m.st.ok.Render(padRight("  "+m.glyph.ok, markerWidth)), m.st.muted.Render(item.Label)
 	case focused:
 		marker = m.st.muted.Render(m.glyph.off)
 		if item.On {
-			marker = m.st.accent.Render(m.glyph.on)
+			marker = m.st.ok.Render(m.glyph.on)
 		}
 		return marker, m.st.title.Render(item.Label)
 	case item.On:
-		return m.st.accent.Render(m.glyph.on), item.Label
+		return m.st.ok.Render(m.glyph.on), item.Label
 	}
 	return m.st.muted.Render(m.glyph.off), m.st.muted.Render(item.Label)
 }
@@ -807,10 +795,7 @@ func (m *model) footer(width int) string {
 	var keys []string
 	switch m.phase {
 	case planning:
-		keys = []string{key("enter", strings.ToLower(m.action())), key("space", "toggle"), key("↑↓", "move"), key("esc", "quit")}
-		if m.setup.asking() {
-			keys = []string{key("y/enter", strings.ToLower(m.action())), key("n", "skip agents"), key("space", "toggle"), key("↑↓", "move"), key("esc", "quit")}
-		}
+		keys = []string{key("enter", strings.ToLower(m.action())), key("space", "yes/no"), key("↑↓", "move"), key("esc", "quit")}
 	case running:
 		switch {
 		case m.choice != nil:

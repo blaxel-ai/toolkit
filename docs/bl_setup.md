@@ -21,9 +21,11 @@ documentation. It then logs you in to Blaxel in your browser. The agents use
 that login through bl mcp, so they need no sign-in of their own.
 
 Changing a coding agent's configuration needs your approval. In a terminal,
-setup shows everything it found, selected, and asks "Add Blaxel to your
-coding agents? [Y/n]": Enter or y adds what is selected (Space deselects an
-item first), n leaves your coding agents alone and goes on with the rest.
+setup shows everything it found with a yes/no switch on each line, all set to
+yes: Space turns the line under the cursor to no (or back to yes), and Enter
+installs what says yes. Set the coding agents to no to leave them alone.
+Where the terminal cannot show that screen, setup asks "Add Blaxel to your
+coding agents? [Y/n]" instead: Enter or y adds them, n leaves them alone.
 
 Without a terminal the answer is no: setup adds nothing to coding agents
 unless you ask for it with --yes, with --agent for the agents you name, or

@@ -74,8 +74,10 @@ type Summary struct {
 type Setup struct {
 	Subtitle string
 	Items    []*Item
-	// Question asks for approval of the selected Consent items, yes by
-	// default: Enter or y installs them, n turns them off and goes on.
+	// Question asks for approval of the selected Consent items in plain
+	// output, yes by default: Enter or y installs them, n turns them off and
+	// goes on. The full screen asks nothing: each item shows its own yes/no
+	// switch, yes by default, and Enter installs what says yes.
 	Question string
 	// Tasks receives every item that can be toggled, mapped to whether it is on.
 	Tasks   func(chosen map[string]bool) []Task
@@ -545,6 +547,9 @@ func plainRenderer(out io.Writer) *lipgloss.Renderer {
 // labelWidth aligns details in a second column.
 const labelWidth = 14
 
+// markerWidth is the width of an item's switch: [yes] or [no ].
+const markerWidth = 5
+
 type glyphs struct {
 	ok, fail, warn, pending, pointer, on, off, spark, done, todo string
 	frames                                                       []string
@@ -554,10 +559,10 @@ type glyphs struct {
 // most of them.
 func glyphsFor(unicode bool) glyphs {
 	if !unicode {
-		return glyphs{ok: "+", fail: "x", warn: "!", pending: "-", pointer: ">", on: "[x]", off: "[ ]", spark: "*", done: "#", todo: "-",
+		return glyphs{ok: "+", fail: "x", warn: "!", pending: "-", pointer: ">", on: "[yes]", off: "[no ]", spark: "*", done: "#", todo: "-",
 			frames: []string{"|", "/", "-", "\\"}}
 	}
-	return glyphs{ok: "✓", fail: "✗", warn: "!", pending: "○", pointer: "›", on: "●", off: "○", spark: "✦", done: "━", todo: "─",
+	return glyphs{ok: "✓", fail: "✗", warn: "!", pending: "○", pointer: "›", on: "[yes]", off: "[no ]", spark: "✦", done: "━", todo: "─",
 		frames: []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}}
 }
 

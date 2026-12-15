@@ -418,7 +418,7 @@ func TestPlanWithManyAgentsFitsAndScrolls(t *testing.T) {
 				view = m.View()
 				assertFits(t, view, size[0], size[1], label)
 				if m.cursor < len(m.toggles) {
-					assert.Contains(t, plain(view), "› ● "+m.toggles[m.cursor].Label, "%s: the cursor is visible on %s", label, m.toggles[m.cursor].Label)
+					assert.Contains(t, plain(view), "› [yes] "+m.toggles[m.cursor].Label, "%s: the cursor is visible on %s", label, m.toggles[m.cursor].Label)
 				}
 			}
 		}
@@ -429,7 +429,7 @@ func TestPlanGridMovesByRows(t *testing.T) {
 	m := manyAgents(t, 22, 0)
 	m.Update(tea.WindowSizeMsg{Width: 110, Height: 42})
 	_, columns, _ := m.gridOf(m.toggles[0])
-	require.Equal(t, 4, columns, "a wide terminal shows four columns")
+	require.Equal(t, 3, columns, "a wide terminal shows three columns")
 	m.cursor = 0
 	m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	assert.Equal(t, columns, m.cursor, "down moves one row")
@@ -592,29 +592,31 @@ func TestPlainOutputAsksTheQuestionYesByDefault(t *testing.T) {
 
 // The full-screen plan asks the same question: y or Enter installs, n skips
 // the coding agents and goes on.
-func TestAppConsentQuestion(t *testing.T) {
-	for _, answer := range []tea.KeyMsg{
-		{Type: tea.KeyRunes, Runes: []rune{'y'}},
-		{Type: tea.KeyEnter},
-		{Type: tea.KeyRunes, Runes: []rune{'n'}},
-	} {
-		t.Run(answer.String(), func(t *testing.T) {
-			m := testModel(t, termenv.Ascii)
-			m.setup.Question = "Add Blaxel to your coding agents?"
-			for _, item := range m.setup.Items {
-				item.Consent = item.Done == ""
-			}
-			m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
-			assert.Contains(t, m.View(), "Add Blaxel to your coding agents? [Y/n]")
-			assert.Contains(t, m.View(), "skip agents")
-			_, cmd := m.Update(answer)
-			require.NotNil(t, cmd)
-			assert.Equal(t, running, m.phase)
-			for _, item := range m.setup.Items {
-				if item.Consent {
-					assert.Equal(t, answer.String() != "n", item.On, item.ID)
-				}
-			}
-		})
+// The full screen asks no question: each item shows yes or no, yes by
+// default, and Enter installs what says yes.
+func TestAppShowsYesNoSwitches(t *testing.T) {
+	m := testModel(t, termenv.Ascii)
+	m.setup.Question = "Add Blaxel to your coding agents?"
+	for _, item := range m.setup.Items {
+		item.Consent = item.Done == ""
 	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	view := plain(m.View())
+	assert.NotContains(t, view, "[Y/n]")
+	assert.NotContains(t, view, "[no ]", "everything starts at yes")
+	assert.Contains(t, view, "[yes] ")
+	assert.Contains(t, view, "space yes/no")
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	assert.Nil(t, cmd, "n is not a shortcut that skips the agents")
+	assert.Equal(t, planning, m.phase)
+
+	m.cursor = 0
+	first := m.toggles[0]
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	assert.False(t, first.On)
+	assert.Contains(t, plain(m.View()), "› [no ] "+first.Label)
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	assert.Equal(t, running, m.phase)
+	assert.False(t, first.On, "a switch set to no stays off")
 }
