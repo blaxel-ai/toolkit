@@ -298,6 +298,13 @@ func (s agentStatus) complete(skills, mcp bool) bool {
 	return (!skills || s.skills || s.noSkills) && (!mcp || !s.mcp || len(s.missing) == 0)
 }
 
+// takesSkills reports whether the skills step installs into the agent: one
+// that has them gets an update, a chosen one gets them only when adding skills
+// was approved.
+func (s agentStatus) takesSkills(optSkills, chosen bool) bool {
+	return !s.noSkills && (s.skills || (optSkills && chosen))
+}
+
 // fresh reports whether an earlier setup left nothing in the agent.
 func (s agentStatus) fresh() bool {
 	return (s.noSkills || !s.skills) && len(s.has) == 0 && len(s.outdated) == 0
@@ -639,8 +646,7 @@ func setupTasks(options setupOptions, plan setupPlan, chosen map[string]bool, ou
 	// where links are unavailable (Windows), their folders are copies.
 	var skillsAgents []agentsetup.SkillsAgent
 	for _, agent := range plan.agents {
-		status := plan.status[agent.ID]
-		if (status.skills || (optSkills && chosen["agent:"+agent.ID])) && !status.noSkills {
+		if plan.status[agent.ID].takesSkills(optSkills, chosen["agent:"+agent.ID]) {
 			skillsAgents = append(skillsAgents, agent)
 		}
 	}
@@ -754,7 +760,7 @@ func setupSummary(options setupOptions, plan setupPlan, chosen map[string]bool, 
 			summary.Lines = append(summary.Lines, line)
 			continue
 		}
-		if chosen["skills"] && skillsFailed == nil && len(outcome.skills) > 0 && !status.noSkills {
+		if optSkills, _ := setupOptIns(options); chosen["skills"] && skillsFailed == nil && len(outcome.skills) > 0 && status.takesSkills(optSkills, true) {
 			parts = append(parts, "skills")
 		}
 		if result, ok := results["mcp:"+agent.ID]; ok {

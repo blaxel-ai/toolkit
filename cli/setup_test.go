@@ -1005,6 +1005,11 @@ func TestSetupMCPOptInAddsNoSkills(t *testing.T) {
 		assert.NotContains(t, targets, "claude-code")
 	}
 	assert.NotNil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"), "MCP was approved")
+	for _, line := range strings.Split(recorder.text(t), "\n") {
+		if strings.Contains(line, "Claude Code") {
+			assert.NotContains(t, line, "skills", "the summary claims skills Claude Code did not get")
+		}
+	}
 }
 
 // BL_INSTALL_SKILLS=true alone approves skills, not MCP: switching Cursor's
