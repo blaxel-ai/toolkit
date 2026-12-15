@@ -48,9 +48,11 @@ const (
 	modeEdit
 )
 
+// The review buttons, left to right: Edit, then Install, which has the
+// focus first.
 const (
-	buttonInstall = iota
-	buttonEdit
+	buttonEdit = iota
+	buttonInstall
 )
 
 type row struct {
@@ -134,7 +136,7 @@ func newModel(s *Setup, renderer *lipgloss.Renderer, unicode bool) *model {
 	}
 	m.cursor = len(m.toggles)
 	if len(m.toggles) > 0 {
-		m.mode = modeReview
+		m.mode, m.button = modeReview, buttonInstall
 	}
 	return m
 }
@@ -460,7 +462,7 @@ func (m *model) screen(width int) (body []string, anchor int, pinned []string) {
 	case planning:
 		body, anchor = m.planLines(width)
 		if m.mode == modeReview {
-			buttons := []string{m.action(), "Edit"}
+			buttons := []string{"Edit", m.action()}
 			for i, label := range buttons {
 				buttons[i] = m.st.buttonIdle.Render(label)
 				if i == m.button {

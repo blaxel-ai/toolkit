@@ -608,7 +608,7 @@ func TestPlainOutputAsksTheQuestionYesByDefault(t *testing.T) {
 func reviewModel(t *testing.T) *model {
 	t.Helper()
 	m := testModel(t, termenv.Ascii)
-	m.mode = modeReview
+	m.mode, m.button = modeReview, buttonInstall
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
 	return m
 }
@@ -620,6 +620,7 @@ func TestReviewInstallsEverythingShown(t *testing.T) {
 		assert.Contains(t, view, text)
 	}
 	assert.NotContains(t, view, "›", "the review has no cursor in the list")
+	assert.Regexp(t, "Edit +Install", view, "Edit on the left, Install on the right")
 	assert.NotContains(t, view, "↑↓ scroll", "nothing to scroll")
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	require.NotNil(t, cmd)
@@ -633,7 +634,7 @@ func TestReviewInstallsEverythingShown(t *testing.T) {
 
 func TestEditChangesTheReview(t *testing.T) {
 	m := reviewModel(t)
-	m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
 	assert.Contains(t, plain(m.View()), "enter edit")
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	require.Equal(t, modeEdit, m.mode)
@@ -673,7 +674,7 @@ func TestEscInEditGoesBackAndEscInReviewQuits(t *testing.T) {
 // Install approves stays out of sight.
 func TestReviewListScrolls(t *testing.T) {
 	m := manyAgents(t, 60, 0)
-	m.mode = modeReview
+	m.mode, m.button = modeReview, buttonInstall
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	view := plain(m.View())
 	require.Contains(t, view, "more", "the screen says there is more below")
