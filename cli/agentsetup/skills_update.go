@@ -244,8 +244,8 @@ func (updater SkillsUpdater) apply(ctx context.Context, state *SkillsUpdateState
 		return nil
 	}
 	installed := installedSkillsSet(updater.home, updater.env)
-	if !manual && len(installed) == 0 {
-		state.Skip = "no CLI-managed skills installed; use bl skills install or bl skills update"
+	if len(installed) == 0 {
+		state.Skip = "no CLI-managed skills installed; use bl skills install"
 		return nil
 	}
 	archive, err := downloadSkillsArchiveWithClient(ctx, manifest.BundleURL, updater.client)
@@ -259,11 +259,7 @@ func (updater SkillsUpdater) apply(ctx context.Context, state *SkillsUpdateState
 	}
 	// Only the skills and agents that already have them: a skill the user
 	// removed, or an agent installed since, is set up by bl setup or
-	// bl skills install, never by an update. bl skills update typed on a home
-	// without Blaxel skills is a request to install them.
-	if len(installed) == 0 {
-		installed = nil
-	}
+	// bl skills install, never by an update.
 	result, err := installSkillsSubsetUnlocked(archive, updater.home, updater.env, AgentsWithSkills(updater.home, updater.env), updater.now(), true, installed)
 	if err != nil {
 		return err

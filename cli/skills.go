@@ -40,7 +40,7 @@ stays in ~/.blaxel/skills.`,
 			return agentsetup.WriteSkillsUpdateStatus(cmd.OutOrStdout())
 		}})
 	cmd.AddCommand(&cobra.Command{Use: "update", Short: "Refresh skills from the compatible verified release bundle",
-		Long: "Check the trusted Blaxel skills manifest and install its compatible checksum-verified bundle.\nOnly skills and coding agents that already have them are updated. Modified\nfolders, manager links and plugin copies are preserved. This command\nignores automatic update opt-outs. Restart your coding agent to load changes.\nUntil the first bundle is published, use bl skills install for initial installation.",
+		Long: "Check the trusted Blaxel skills manifest and install its compatible checksum-verified bundle.\nOnly skills and coding agents that already have them are updated. Modified\nfolders, manager links and plugin copies are preserved. This command\nignores automatic update opt-outs. Restart your coding agent to load changes.\nTo install skills that are not installed yet, use bl skills install.",
 		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 			return agentsetup.UpdateSkills(cmd.Context(), cmd.OutOrStdout())
 		}})

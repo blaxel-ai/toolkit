@@ -65,6 +65,7 @@ func fixtureSkillsTransport(address string) http.RoundTripper {
 
 func TestSkillsUpdaterInstallsVerifiedRevisionAndThrottles(t *testing.T) {
 	home := resolvedTempDir(t)
+	seedBlaxelSkills(t, home)
 	archive := buildSkillsArchive(t, testSkillsEntries())
 	manifest := updateManifest(archive, strings.Repeat("a", 40))
 	var manifests, bundles atomic.Int32
@@ -95,6 +96,7 @@ func TestSkillsUpdaterInstallsVerifiedRevisionAndThrottles(t *testing.T) {
 
 func TestSkillsExplicitInstallInvalidatesChangedBundleRevision(t *testing.T) {
 	home := resolvedTempDir(t)
+	seedBlaxelSkills(t, home)
 	archive := buildSkillsArchive(t, testSkillsEntries())
 	manifest := updateManifest(archive, strings.Repeat("a", 40))
 	var bundles atomic.Int32
@@ -287,6 +289,7 @@ func TestSkillsUpdaterOptOutAndExplicitRefresh(t *testing.T) {
 	for _, scenario := range []string{"saved", "CI", "BL_INSTALL_SKILLS"} {
 		t.Run(scenario, func(t *testing.T) {
 			home := resolvedTempDir(t)
+			seedBlaxelSkills(t, home)
 			var requests atomic.Int32
 			updater := fixtureUpdater(t, home, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
@@ -527,6 +530,7 @@ func TestSkillsUpdaterFollowsASymlinkedSkillsFolderOnlyInsideHome(t *testing.T) 
 
 func TestSkillsUpdaterAcceptsUppercaseChecksum(t *testing.T) {
 	home := resolvedTempDir(t)
+	seedBlaxelSkills(t, home)
 	archive := buildSkillsArchive(t, testSkillsEntries())
 	manifest := updateManifest(archive, strings.Repeat("c", 40))
 	manifest.SHA256 = strings.ToUpper(manifest.SHA256)
@@ -604,3 +608,29 @@ func TestSkillsUpdaterKeepsRemovedSkillsRemoved(t *testing.T) {
 	assert.Equal(t, []string{"blaxel-cli"}, InstalledBlaxelSkills(home, noEnv))
 }
 
+
+// seedBlaxelSkills records the Blaxel skills in the skills lock, as an earlier
+// install does: bl skills update refreshes only skills that are installed.
+func seedBlaxelSkills(t *testing.T, home string) {
+	t.Helper()
+	lock := SkillsLockPath(home, noEnv)
+	require.NoError(t, os.MkdirAll(filepath.Dir(lock), 0o755))
+	require.NoError(t, os.WriteFile(lock, []byte(`{"version":3,"skills":{"blaxel-cli":{"source":"`+skillsRepo+`"},"blaxel-sdk":{"source":"`+skillsRepo+`"}}}`), 0o644))
+}
+
+// bl skills update on a home without Blaxel skills installs none: that is
+// bl skills install's job.
+func TestManualSkillsUpdateInstallsNothingOnACleanHome(t *testing.T) {
+	home := resolvedTempDir(t)
+	archive := buildSkillsArchive(t, testSkillsEntries())
+	manifest := updateManifest(archive, strings.Repeat("a", 40))
+	updater := fixtureUpdater(t, home, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/manifest" {
+			_ = json.NewEncoder(w).Encode(manifest)
+		} else {
+			_, _ = w.Write(archive)
+		}
+	}))
+	require.NoError(t, updater.check(context.Background(), true))
+	assert.NoDirExists(t, filepath.Join(home, ".agents", "skills"))
+}

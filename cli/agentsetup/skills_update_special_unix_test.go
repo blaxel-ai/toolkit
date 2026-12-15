@@ -19,6 +19,7 @@ import (
 
 func TestSkillsUpdateRejectsFIFOManifestAndReleasesLock(t *testing.T) {
 	home := t.TempDir()
+	seedBlaxelSkills(t, home)
 	manifestPath := filepath.Join(home, ".agents", "skills", "blaxel-cli", "SKILL.md")
 	require.NoError(t, os.MkdirAll(filepath.Dir(manifestPath), 0755))
 	require.NoError(t, unix.Mkfifo(manifestPath, 0600))
