@@ -256,7 +256,9 @@ func (updater SkillsUpdater) apply(ctx context.Context, state *SkillsUpdateState
 	if !strings.EqualFold(hex.EncodeToString(hash[:]), manifest.SHA256) {
 		return errors.New("skills bundle checksum mismatch; installed skills were left unchanged")
 	}
-	result, err := installSkillsArchiveUnlocked(archive, updater.home, updater.env, detectedSkillsAgents(updater.home, updater.env), updater.now(), true)
+	// Only the agents that already have the skills: an agent installed since
+	// is set up by bl setup or bl skills install, never by an update.
+	result, err := installSkillsArchiveUnlocked(archive, updater.home, updater.env, AgentsWithSkills(updater.home, updater.env), updater.now(), true)
 	if err != nil {
 		return err
 	}

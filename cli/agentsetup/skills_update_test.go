@@ -542,3 +542,28 @@ func TestSkillsUpdaterAcceptsUppercaseChecksum(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, manifest.Revision, state.VerifiedRevision)
 }
+
+// An update refreshes the skills where they are; an agent installed since
+// gets them only from bl setup or bl skills install.
+func TestSkillsUpdaterAddsNoSkillsToNewAgents(t *testing.T) {
+	home := resolvedTempDir(t)
+	_, err := InstallSkillsArchive(buildSkillsArchive(t, testSkillsEntries()), home, noEnv, nil, time.Now())
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0755))
+	entries := testSkillsEntries()
+	entries[1].body = skillManifest("blaxel-cli") + "Updated.\n"
+	updated := buildSkillsArchive(t, entries)
+	manifest := updateManifest(updated, strings.Repeat("e", 40))
+	updater := fixtureUpdater(t, home, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/manifest" {
+			_ = json.NewEncoder(w).Encode(manifest)
+		} else {
+			_, _ = w.Write(updated)
+		}
+	}))
+	require.NoError(t, updater.check(context.Background(), true))
+	assert.Equal(t, skillManifest("blaxel-cli")+"Updated.\n", readTestFile(t, filepath.Join(home, ".agents", "skills", "blaxel-cli", "SKILL.md")))
+	assert.NoDirExists(t, filepath.Join(home, ".claude", "skills"))
+	assert.NoDirExists(t, filepath.Join(home, ".pi", "agent", "skills"))
+}

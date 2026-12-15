@@ -15,14 +15,17 @@ func SkillsCmd() *cobra.Command {
 		Use: "skills", Short: "Manage Blaxel skills for coding agents",
 		Long: `Manage the Blaxel agent skills installed for your coding agents.
 
-Once skills are installed, ordinary bl commands and bl mcp check for a newer
-verified skills bundle at most every six hours. Turn this off with
-bl skills autoupdate off, or with BL_INSTALL_SKILLS=false; CI is skipped.
+Skills are installed only when you ask: with bl setup or bl skills install.
+Once they are, ordinary bl commands and bl mcp check for a newer verified
+skills bundle at most every six hours, and update them only where they are
+already installed. Turn this off with bl skills autoupdate off, or with
+BL_INSTALL_SKILLS=false; CI is skipped.
 
-To uninstall, run bl skills autoupdate off so automatic updates and CLI
-upgrades stop reinstalling them, then delete the blaxel-* folders in
-~/.agents/skills and the matching links in each coding agent's skills folder
-(for example ~/.claude/skills). The update state stays in ~/.blaxel/skills.`,
+To uninstall, delete the blaxel-* folders in ~/.agents/skills and the matching
+links in each coding agent's skills folder (for example ~/.claude/skills), then
+remove the blaxel-* entries from ~/.agents/.skill-lock.json. Updates and CLI
+upgrades do not bring back skills that are not installed. The update state
+stays in ~/.blaxel/skills.`,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return nil },
 	}
 	cmd.AddCommand(&cobra.Command{
@@ -37,7 +40,7 @@ upgrades stop reinstalling them, then delete the blaxel-* folders in
 			return agentsetup.WriteSkillsUpdateStatus(cmd.OutOrStdout())
 		}})
 	cmd.AddCommand(&cobra.Command{Use: "update", Short: "Refresh skills from the compatible verified release bundle",
-		Long: "Check the trusted Blaxel skills manifest and install its compatible checksum-verified bundle.\nModified folders, manager links and plugin copies are preserved. This command\nignores automatic update opt-outs. Restart your coding agent to load changes.\nUntil the first bundle is published, use bl skills install for initial installation.",
+		Long: "Check the trusted Blaxel skills manifest and install its compatible checksum-verified bundle.\nOnly skills and coding agents that already have them are updated. Modified\nfolders, manager links and plugin copies are preserved. This command\nignores automatic update opt-outs. Restart your coding agent to load changes.\nUntil the first bundle is published, use bl skills install for initial installation.",
 		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 			return agentsetup.UpdateSkills(cmd.Context(), cmd.OutOrStdout())
 		}})

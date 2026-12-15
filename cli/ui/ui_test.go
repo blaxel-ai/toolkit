@@ -117,14 +117,16 @@ func TestPlainOutputAsksOnTheTerminal(t *testing.T) {
 	}
 	var out strings.Builder
 	var picked string
-	setup(&picked).runPlain(context.Background(), &out, bufio.NewReader(strings.NewReader("x\n2\n")))
+	_, err := setup(&picked).runPlain(context.Background(), &out, bufio.NewReader(strings.NewReader("x\n2\n")))
+	require.NoError(t, err)
 	assert.Equal(t, "other", picked, "a wrong answer is asked again")
 	assert.Contains(t, out.String(), "2  other")
 
 	// Without a terminal, there is no one to ask.
 	out.Reset()
 	picked = ""
-	setup(&picked).runPlain(context.Background(), &out, nil)
+	_, err = setup(&picked).runPlain(context.Background(), &out, nil)
+	require.NoError(t, err)
 	assert.Empty(t, picked)
 	assert.Contains(t, out.String(), "no choice is possible without a terminal")
 }
@@ -534,4 +536,85 @@ func TestPlanOpensAtTheTop(t *testing.T) {
 	assert.Contains(t, view, "CODING AGENTS", "the plan opens at its first group")
 	assert.Regexp(t, `↓ \d+ more`, view, "with a marker for what is below")
 	assert.NotRegexp(t, `↑ \d+ more`, view, "and nothing above")
+}
+
+// In plain output on a terminal, setup lists the selected Consent items and
+// asks its question, yes by default. No turns them off; the rest still runs.
+func TestPlainOutputAsksTheQuestionYesByDefault(t *testing.T) {
+	for _, test := range []struct {
+		answer string
+		agents bool
+	}{
+		{"\n", true},
+		{"y\n", true},
+		{" YES \n", true},
+		{"n\n", false},
+		{"no\n", false},
+		{"later\n", false},
+		{"", false}, // stdin closed: nobody answered
+	} {
+		t.Run(fmt.Sprintf("%q", test.answer), func(t *testing.T) {
+			var chosen map[string]bool
+			setup := &Setup{
+				Question: "Add Blaxel to your coding agents?",
+				Items: []*Item{
+					{ID: "agent:cursor", Label: "Cursor", Detail: "skills · MCP", On: true, Consent: true},
+					{ID: "agent:codex", Label: "Codex", Detail: "skills · MCP", Consent: true},
+					{ID: "login", Label: "Log in", On: true},
+					{ID: "account", Label: "Logged in", Done: "main"},
+				},
+				Tasks: func(c map[string]bool) []Task {
+					chosen = c
+					return nil
+				},
+				Summary: func(map[string]Result) Summary { return Summary{Title: "done"} },
+			}
+			var out strings.Builder
+			_, err := setup.runPlain(context.Background(), &out, bufio.NewReader(strings.NewReader(test.answer)))
+			require.NoError(t, err)
+			assert.Equal(t, test.agents, chosen["agent:cursor"])
+			assert.True(t, chosen["login"], "the answer only covers the coding agents")
+			assert.Contains(t, out.String(), "Cursor")
+			assert.NotContains(t, out.String(), "Codex", "only what is selected is listed")
+			assert.Contains(t, out.String(), "Add Blaxel to your coding agents? [Y/n]")
+		})
+	}
+
+	// No Consent item selected: no question.
+	var out strings.Builder
+	setup := &Setup{Question: "Add Blaxel to your coding agents?", Items: []*Item{{ID: "agent:codex", Label: "Codex", Consent: true}},
+		Tasks:   func(map[string]bool) []Task { return nil },
+		Summary: func(map[string]Result) Summary { return Summary{Title: "done"} }}
+	_, err := setup.runPlain(context.Background(), &out, bufio.NewReader(strings.NewReader("")))
+	require.NoError(t, err)
+	assert.NotContains(t, out.String(), "[Y/n]")
+}
+
+// The full-screen plan asks the same question: y or Enter installs, n skips
+// the coding agents and goes on.
+func TestAppConsentQuestion(t *testing.T) {
+	for _, answer := range []tea.KeyMsg{
+		{Type: tea.KeyRunes, Runes: []rune{'y'}},
+		{Type: tea.KeyEnter},
+		{Type: tea.KeyRunes, Runes: []rune{'n'}},
+	} {
+		t.Run(answer.String(), func(t *testing.T) {
+			m := testModel(t, termenv.Ascii)
+			m.setup.Question = "Add Blaxel to your coding agents?"
+			for _, item := range m.setup.Items {
+				item.Consent = item.Done == ""
+			}
+			m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+			assert.Contains(t, m.View(), "Add Blaxel to your coding agents? [Y/n]")
+			assert.Contains(t, m.View(), "skip agents")
+			_, cmd := m.Update(answer)
+			require.NotNil(t, cmd)
+			assert.Equal(t, running, m.phase)
+			for _, item := range m.setup.Items {
+				if item.Consent {
+					assert.Equal(t, answer.String() != "n", item.On, item.ID)
+				}
+			}
+		})
+	}
 }

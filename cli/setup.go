@@ -21,13 +21,16 @@ import (
 )
 
 const (
-	// mcpInstallEnv=false stops setup from adding the Blaxel MCP servers by default.
+	// mcpInstallEnv=true opts in to adding the Blaxel MCP servers to every
+	// detected agent; =false stops setup from offering them.
 	mcpInstallEnv = "BL_INSTALL_MCP"
 	// loginInstallEnv=false stops setup from logging in by default.
 	loginInstallEnv = "BL_INSTALL_LOGIN"
 	// trackingInstallEnv=false disables usage capture and setup's tracking choice.
 	trackingInstallEnv = "BL_INSTALL_TRACKING"
-	// The installers describe what they already did, for the setup screens.
+	// The installers mark the setup they run, and describe what they already
+	// did, for the setup screens.
+	installerEnv       = "BL_INSTALLER"
 	installerShellEnv  = "BL_INSTALLER_SHELL"
 	installerReloadEnv = "BL_INSTALLER_RELOAD"
 	setupDocsURL       = "https://docs.blaxel.ai/skills-mcp"
@@ -71,19 +74,27 @@ workspaces, setup opens the Console so you can create or join one, and waits
 up to five minutes for it to become available.
 
 For the coding agents found on this machine (Claude Code, Codex, Cursor, ...),
-setup installs the Blaxel agent skills and adds two MCP servers: blaxel, to
+setup can install the Blaxel agent skills and add two MCP servers: blaxel, to
 manage your workspace resources, and blaxel-docs, to search the Blaxel
 documentation. It then logs you in to Blaxel in your browser. The agents use
 that login through bl mcp, so they need no sign-in of their own.
 
-In a terminal, setup shows everything it found, selected, and installs it
-when you press Enter; --yes installs it without showing the plan. Without a
-terminal, setup installs the same defaults and skips the browser login, so
-run bl login afterwards. The usage and error reports toggle controls the saved
-tracking preference. New setup plans keep reports selected by default; an
-existing saved choice is retained. Anonymous usage capture is disabled in CI,
-by any nonempty DO_NOT_TRACK, or by BL_INSTALL_TRACKING=false. Error reports
-keep the SDK's existing DO_NOT_TRACK semantics.
+Changing a coding agent's configuration needs your approval. In a terminal,
+setup shows everything it found, selected, and asks "Add Blaxel to your
+coding agents? [Y/n]": Enter or y adds what is selected (Space deselects an
+item first), n leaves your coding agents alone and goes on with the rest.
+
+Without a terminal the answer is no: setup adds nothing to coding agents
+unless you ask for it with --yes, with --agent for the agents you name, or
+with BL_INSTALL_SKILLS=true or BL_INSTALL_MCP=true. The --yes an installer
+passes on its own does not count. Without a terminal, setup also skips the
+browser login, so run bl login afterwards.
+
+The usage and error reports toggle controls the saved tracking preference.
+New setup plans keep reports selected by default; an existing saved choice is
+retained. Anonymous usage capture is disabled in CI, by any nonempty
+DO_NOT_TRACK, or by BL_INSTALL_TRACKING=false. Error reports keep the SDK's
+existing DO_NOT_TRACK semantics.
 
 Events, properties and opt-outs: ` + core.UsageDisclosureURL + `
 
@@ -91,10 +102,10 @@ Setup only adds what is missing, and it is safe to run again after
 installing another agent. MCP server entries you configured yourself are left
 unchanged; the hosted blaxel server added by earlier versions is switched to
 bl mcp. A blaxel server that the Blaxel plugin provides is left to the plugin.`,
-		Example: `  # See what setup found, then press Enter to install
+		Example: `  # See what setup found, then answer Y or n
   bl setup
 
-  # Install the defaults without showing the plan
+  # Add Blaxel to the detected coding agents without asking (scripts, CI)
   bl setup --yes
 
   # Set up only Claude Code and Codex, without logging in
@@ -161,7 +172,7 @@ bl mcp. A blaxel server that the Blaxel plugin provides is left to the plugin.`,
 			return err
 		},
 	}
-	cmd.Flags().BoolVarP(&options.yes, "yes", "y", false, "Install the defaults without showing the plan")
+	cmd.Flags().BoolVarP(&options.yes, "yes", "y", false, "Answer yes without asking: add Blaxel to the detected coding agents")
 	cmd.Flags().StringSliceVar(&options.agents, "agent", nil, "Coding agents to set up instead of the detected ones (for example claude-code,codex)")
 	cmd.Flags().BoolVar(&options.skipSkills, "skip-skills", false, "Do not install the Blaxel agent skills")
 	cmd.Flags().BoolVar(&options.skipMCP, "skip-mcp", false, "Do not add the Blaxel MCP servers")
@@ -354,14 +365,37 @@ func setupOffers(options setupOptions) (skills, mcp bool) {
 	return !options.skipSkills && !envDisabled(options.env, agentsetup.SkillsInstallEnv), !options.skipMCP && !envDisabled(options.env, mcpInstallEnv)
 }
 
-// setupItems is the plan the user sees. Everything new is selected, and what
-// an earlier setup already did is shown as done.
+// setupOptIns reports whether the plan selects adding the skills and the MCP
+// servers to coding agents that do not have them yet. Writing to an agent's
+// configuration needs the user's approval, and the approval defaults to yes:
+//   - the plan is shown in a terminal, where the user confirms it (Enter, or
+//     y in plain output) or deselects what they do not want;
+//   - the user ran bl setup --yes themselves, or named agents with --agent;
+//   - BL_INSTALL_SKILLS=true or BL_INSTALL_MCP=true.
+//
+// Runs nobody can approve add nothing: without a terminal and without --yes,
+// or the installers' own --yes (BL_INSTALLER=1), as when a coding agent runs
+// the installer for its user.
+func setupOptIns(options setupOptions) (skills, mcp bool) {
+	installer := strings.TrimSpace(options.env(installerEnv)) != ""
+	approved := len(options.agents) > 0 || (options.interactive && !options.yes) || (options.yes && !installer)
+	return approved || agentsetup.AutomaticInstallOptedIn(options.env, agentsetup.SkillsInstallEnv),
+		approved || agentsetup.AutomaticInstallOptedIn(options.env, mcpInstallEnv)
+}
+
+// setupItems is the plan the user sees. Adding Blaxel to an agent is selected
+// when the user can approve it (setupOptIns). Updating what an earlier
+// setup installed starts selected: the skills, and an agent whose only change
+// is switching its own Blaxel MCP entry to bl mcp. What an earlier setup
+// already did is shown as done.
 func setupItems(options setupOptions, plan setupPlan) []*ui.Item {
 	offerSkills, offerMCP := setupOffers(options)
+	optSkills, optMCP := setupOptIns(options)
 	var agentItems []*ui.Item
 	toSetUp, firstRun := 0, len(plan.skills) == 0
 	needs := map[string]int{}
 	present := map[string]int{}
+	switches := map[string]int{} // servers selected agents switch to bl mcp
 	for _, agent := range plan.agents {
 		status := plan.status[agent.ID]
 		firstRun = firstRun && status.fresh()
@@ -381,6 +415,7 @@ func setupItems(options setupOptions, plan setupPlan) []*ui.Item {
 		}
 		toSetUp++
 		detail := capabilities
+		on := optSkills || optMCP
 		if !status.fresh() {
 			var add, update []string
 			if offerSkills && !status.skills && !status.noSkills {
@@ -409,6 +444,12 @@ func setupItems(options setupOptions, plan setupPlan) []*ui.Item {
 				parts = append(parts, "switch "+strings.Join(update, ", ")+" to your bl login")
 			}
 			detail = strings.Join(parts, " · ")
+			if len(add) == 0 && len(update) > 0 {
+				on = true
+				for _, name := range status.outdated {
+					switches[name]++
+				}
+			}
 		}
 		for _, name := range status.missing {
 			needs[name]++
@@ -416,7 +457,7 @@ func setupItems(options setupOptions, plan setupPlan) []*ui.Item {
 		for _, name := range status.has {
 			present[name]++
 		}
-		agentItems = append(agentItems, &ui.Item{ID: "agent:" + agent.ID, Label: agent.Name, Detail: detail, On: true})
+		agentItems = append(agentItems, &ui.Item{ID: "agent:" + agent.ID, Label: agent.Name, Detail: detail, On: on, Consent: true})
 	}
 	group := fmt.Sprintf("Coding agents · %d found", len(plan.agents))
 	switch {
@@ -430,10 +471,10 @@ func setupItems(options setupOptions, plan setupPlan) []*ui.Item {
 	}
 	items := agentItems
 	if offerSkills {
-		item := &ui.Item{ID: "skills", Group: "Blaxel", Label: "Agent skills", Detail: "teach your agents bl and the SDKs", On: true}
+		item := &ui.Item{ID: "skills", Group: "Blaxel", Label: "Agent skills", Detail: "teach your agents bl and the SDKs", On: optSkills, Consent: true}
 		switch {
 		case len(plan.skills) > 0:
-			item.Detail, item.Update = "update to the latest", true
+			item.Detail, item.Update, item.On = "update to the latest", true, true
 		case len(plan.agents) == 0:
 			item.Detail = "to ~/.agents/skills, read by most agents"
 		}
@@ -446,7 +487,7 @@ func setupItems(options setupOptions, plan setupPlan) []*ui.Item {
 		} {
 			switch {
 			case needs[server.name] > 0:
-				items = append(items, &ui.Item{ID: server.id, Group: "Blaxel", Label: server.label, Detail: server.detail, On: true})
+				items = append(items, &ui.Item{ID: server.id, Group: "Blaxel", Label: server.label, Detail: server.detail, On: optMCP || switches[server.name] > 0, Consent: true})
 			case present[server.name] > 0:
 				items = append(items, &ui.Item{ID: server.id, Group: "Blaxel", Label: server.label,
 					Done: fmt.Sprintf("in %d %s", present[server.name], plural(present[server.name], "agent", "agents"))})
@@ -514,6 +555,7 @@ func runSetup(ctx context.Context, options setupOptions) (setupErr error) {
 	setup := &ui.Setup{
 		Subtitle: options.subtitle,
 		Items:    setupItems(options, plan),
+		Question: "Add Blaxel to your coding agents?",
 		Tasks:    func(chosen map[string]bool) []ui.Task { return setupTasks(options, plan, chosen, outcome) },
 	}
 	var chosen map[string]bool
@@ -782,6 +824,13 @@ func setupSummary(options setupOptions, plan setupPlan, chosen map[string]bool, 
 	if loggedIn == "" && !options.skipLogin && !envDisabled(options.env, loginInstallEnv) {
 		summary.Next = append(summary.Next, [2]string{"bl login", "log in to Blaxel"})
 	}
+	// Nobody approved adding the agents: say how to.
+	if optSkills, optMCP := setupOptIns(options); !optSkills && !optMCP && slices.ContainsFunc(plan.agents, func(agent agentsetup.SkillsAgent) bool {
+		offerSkills, offerMCP := setupOffers(options)
+		return !plan.status[agent.ID].complete(offerSkills, offerMCP)
+	}) {
+		summary.Next = append(summary.Next, [2]string{"bl setup", "approve the Blaxel skills and MCP for your coding agents"})
+	}
 	// The agents sign in through bl mcp with the bl login: no sign-in each.
 	if len(summary.Lines) > 0 && len(agents) > 0 {
 		summary.Next = append(summary.Next, [2]string{"Restart your agents", `and ask: "Create a Blaxel sandbox"`})
@@ -855,15 +904,46 @@ func runSetupRefresh(ctx context.Context, options setupOptions) {
 	}
 	skills = skills && !options.skipSkills
 	mcp = mcp && !options.skipMCP
-	parts := []string{"skills skipped", "MCP skipped"}
-	problems := 0
-	if skills {
-		var selected []agentsetup.SkillsAgent
+	// Refresh only touches what the user already installed, unless they opted
+	// in to adding Blaxel to every detected agent with =true.
+	addSkills := agentsetup.AutomaticInstallOptedIn(options.env, agentsetup.SkillsInstallEnv)
+	addMCP := agentsetup.AutomaticInstallOptedIn(options.env, mcpInstallEnv)
+	var selected []agentsetup.SkillsAgent
+	switch {
+	case !skills:
+	case addSkills:
 		for _, agent := range agents {
 			if !agentsetup.IsMCPOnlyAgent(agent.ID) {
 				selected = append(selected, agent)
 			}
 		}
+	case len(agentsetup.InstalledBlaxelSkills(options.home, options.env)) == 0:
+		skills = false
+	default:
+		selected = agentsetup.AgentsWithSkills(options.home, options.env)
+	}
+	servers := map[string][]agentsetup.MCPServer{}
+	if mcp {
+		for _, agent := range agents {
+			target, ok := agentsetup.MCPTargets[agent.ID]
+			if !ok {
+				continue
+			}
+			for _, server := range []agentsetup.MCPServer{options.resourceServer, options.documentsServer} {
+				if addMCP || agentsetup.ClassifyMCPEntry(options.mcp, server, target.Entry(options.mcp, server.Name)) != agentsetup.MCPEntryAbsent {
+					servers[agent.ID] = append(servers[agent.ID], server)
+				}
+			}
+		}
+		mcp = len(servers) > 0
+	}
+	if !skills && !mcp {
+		// Nothing of Blaxel's is installed: nothing to refresh or report.
+		return
+	}
+	parts := []string{"skills skipped", "MCP skipped"}
+	problems := 0
+	if skills {
 		skillsCtx, cancel := context.WithTimeout(ctx, setupRefreshSkillsTimeout)
 		result, err := options.installSkills(skillsCtx, selected)
 		cancel()
@@ -885,8 +965,8 @@ func runSetupRefresh(ctx context.Context, options setupOptions) {
 		defer cancel()
 		added, updated, kept, plugin := 0, 0, 0, 0
 		for _, agent := range agents {
-			if target, ok := agentsetup.MCPTargets[agent.ID]; ok {
-				result := agentsetup.ConfigureAgentMCP(mcpCtx, options.mcp, target, []agentsetup.MCPServer{options.resourceServer, options.documentsServer})
+			if target, ok := agentsetup.MCPTargets[agent.ID]; ok && len(servers[agent.ID]) > 0 {
+				result := agentsetup.ConfigureAgentMCP(mcpCtx, options.mcp, target, servers[agent.ID])
 				added += len(result.Added)
 				updated += len(result.Updated)
 				kept += len(result.Existing)

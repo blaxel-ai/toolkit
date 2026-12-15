@@ -217,6 +217,17 @@ func (m *model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			m.start()
 			return m, m.waitForEvent()
+		case "y", "Y":
+			if m.setup.asking() {
+				m.start()
+				return m, m.waitForEvent()
+			}
+		case "n", "N":
+			if m.setup.asking() {
+				m.setup.decline()
+				m.start()
+				return m, m.waitForEvent()
+			}
 		}
 	case running:
 		if m.choice != nil {
@@ -388,7 +399,11 @@ func (m *model) screen(width int) (body []string, anchor int, pinned []string) {
 		if m.cursor == len(m.toggles) {
 			button = m.st.button.Render(m.action())
 		}
-		return body, anchor, []string{center(button, width)}
+		pinned = []string{center(button, width)}
+		if m.setup.asking() {
+			pinned = append([]string{center(m.st.title.Render(m.setup.Question)+" "+m.st.muted.Render("[Y/n]"), width)}, pinned...)
+		}
+		return body, anchor, pinned
 	case running:
 		body, anchor = m.runningLines(width)
 		return body, anchor, []string{m.progressBar(width)}
@@ -793,6 +808,9 @@ func (m *model) footer(width int) string {
 	switch m.phase {
 	case planning:
 		keys = []string{key("enter", strings.ToLower(m.action())), key("space", "toggle"), key("↑↓", "move"), key("esc", "quit")}
+		if m.setup.asking() {
+			keys = []string{key("y/enter", strings.ToLower(m.action())), key("n", "skip agents"), key("space", "toggle"), key("↑↓", "move"), key("esc", "quit")}
+		}
 	case running:
 		switch {
 		case m.choice != nil:

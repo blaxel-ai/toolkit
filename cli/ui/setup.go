@@ -24,7 +24,10 @@ type Item struct {
 	On                       bool
 	// Update marks an item that refreshes something already installed.
 	Update bool
-	Done   string
+	// Consent marks an item that changes the user's coding agents: the
+	// setup's Question covers it, and answering no turns it off.
+	Consent bool
+	Done    string
 }
 
 // Task is one piece of work, shown as a row while setup runs. Tasks run
@@ -71,6 +74,9 @@ type Summary struct {
 type Setup struct {
 	Subtitle string
 	Items    []*Item
+	// Question asks for approval of the selected Consent items, yes by
+	// default: Enter or y installs them, n turns them off and goes on.
+	Question string
 	// Tasks receives every item that can be toggled, mapped to whether it is on.
 	Tasks   func(chosen map[string]bool) []Task
 	Summary func(results map[string]Result) Summary
@@ -109,7 +115,7 @@ func (s *Setup) Run(ctx context.Context, options Options) (Summary, error) {
 			in = bufio.NewReader(file)
 		}
 	}
-	return s.runPlain(ctx, out, in), nil
+	return s.runPlain(ctx, out, in)
 }
 
 func fancyTerminal(file *os.File) bool {
@@ -271,7 +277,9 @@ func (s *skipper) any() bool {
 }
 
 // runPlain prints the setup as plain lines, for logs, CI and coding agents.
-func (s *Setup) runPlain(ctx context.Context, out io.Writer, in *bufio.Reader) Summary {
+// runPlain prints the setup as plain lines. With in, a terminal, it first
+// lists what is selected and asks for approval, yes by default.
+func (s *Setup) runPlain(ctx context.Context, out io.Writer, in *bufio.Reader) (Summary, error) {
 	st := newStyles(plainRenderer(out))
 	glyph := glyphsFor(true)
 	if s.Subtitle != "" {
@@ -281,6 +289,9 @@ func (s *Setup) runPlain(ctx context.Context, out io.Writer, in *bufio.Reader) S
 		if item.Done != "" {
 			_, _ = fmt.Fprintln(out, plainLine(st, glyph.ok, item.Label, item.Done))
 		}
+	}
+	if in != nil && s.asking() && !plainApprove(out, st, glyph, s.Question, s.Items, in) {
+		s.decline()
 	}
 	events := make(chan event)
 	tasks := s.Tasks(s.chosen())
@@ -307,7 +318,46 @@ func (s *Setup) runPlain(ctx context.Context, out io.Writer, in *bufio.Reader) S
 	summary := s.Summary(results)
 	// Logs keep every line, for people and agents reading them later.
 	printSummary(out, st, glyph, summary, 0, false, 120)
-	return summary
+	return summary, nil
+}
+
+// asking reports whether the Question applies: some Consent item is selected.
+func (s *Setup) asking() bool {
+	if s.Question == "" {
+		return false
+	}
+	for _, item := range s.Items {
+		if item.Consent && item.On && item.Done == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// decline answers no to the Question: every Consent item is turned off.
+func (s *Setup) decline() {
+	for _, item := range s.Items {
+		if item.Consent {
+			item.On = false
+		}
+	}
+}
+
+// plainApprove lists the selected Consent items and asks the question. An
+// empty answer is yes; anything but y or yes is no, as is a closed input.
+func plainApprove(out io.Writer, st styles, glyph glyphs, question string, items []*Item, in *bufio.Reader) bool {
+	for _, item := range items {
+		if item.Consent && item.On && item.Done == "" {
+			_, _ = fmt.Fprintln(out, plainLine(st, glyph.on, item.Label, item.Detail))
+		}
+	}
+	_, _ = fmt.Fprint(out, "  "+question+" [Y/n] ")
+	line, err := in.ReadString('\n')
+	answer := strings.ToLower(strings.TrimSpace(line))
+	if answer == "" {
+		return err == nil || errors.Is(err, io.EOF) && line != ""
+	}
+	return answer == "y" || answer == "yes"
 }
 
 // plainChoose lists the options and reads the number of one from in; -1

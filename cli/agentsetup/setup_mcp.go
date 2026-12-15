@@ -127,10 +127,10 @@ func (e MCPEnv) paths() SkillsAgentPaths {
 type MCPEntryState int
 
 const (
-	mcpEntryAbsent   MCPEntryState = iota
-	MCPEntryCurrent                // what setup writes, or the same server
-	MCPEntryOutdated               // one setup wrote before, which it replaces
-	MCPEntryCustom                 // someone else's entry, left alone
+	MCPEntryAbsent   MCPEntryState = iota // no entry of that name
+	MCPEntryCurrent                       // what setup writes, or the same server
+	MCPEntryOutdated                      // one setup wrote before, which it replaces
+	MCPEntryCustom                        // someone else's entry, left alone
 )
 
 // ClassifyMCPEntry decides what setup does with an existing entry. Only
@@ -138,7 +138,7 @@ const (
 // Custom arguments, env, headers, unknown keys and disabled entries stay intact.
 func ClassifyMCPEntry(e MCPEnv, server MCPServer, entry map[string]any) MCPEntryState {
 	if entry == nil {
-		return mcpEntryAbsent
+		return MCPEntryAbsent
 	}
 	if !server.local() {
 		return MCPEntryCurrent

@@ -413,7 +413,7 @@ func TestClassifyMCPEntry(t *testing.T) {
 		entry map[string]any
 		want  MCPEntryState
 	}{
-		"absent":                {nil, mcpEntryAbsent},
+		"absent":                {nil, MCPEntryAbsent},
 		"bl mcp":                {map[string]any{"command": "/opt/blaxel/bin/bl", "args": []any{"mcp"}}, MCPEntryCurrent},
 		"another bl":            {map[string]any{"command": "/usr/local/bin/blaxel", "args": []any{"mcp", "-w", "x"}}, MCPEntryCustom},
 		"bare bl":               {map[string]any{"type": "stdio", "command": "bl", "args": []any{"mcp"}}, MCPEntryCurrent},
