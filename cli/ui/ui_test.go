@@ -678,3 +678,27 @@ func TestItemLineFitsWithTheSwitch(t *testing.T) {
 		assert.True(t, strings.HasSuffix(line, "…") || strings.HasSuffix(line, "..."), line)
 	}
 }
+
+// When what Quick install adds is taller than the screen, the arrows scroll
+// it, so nothing Enter approves stays out of sight.
+func TestQuickInstallListScrolls(t *testing.T) {
+	m := manyAgents(t, 60, 0)
+	m.steps = choiceGroups(m.setup.Items)
+	m.mode = modeChoose
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	view := plain(m.View())
+	require.Contains(t, view, "more", "the screen says there is more below")
+	require.NotContains(t, view, "Agent 60")
+	for range 100 {
+		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		view = plain(m.View())
+	}
+	assert.Contains(t, view, "Agent 60", "down reaches the end of the list")
+	assert.LessOrEqual(t, lipgloss.Height(m.View()), 24)
+	for range 100 {
+		m.Update(tea.KeyMsg{Type: tea.KeyUp})
+		m.View()
+	}
+	assert.Equal(t, 0, m.pick, "up scrolls back, then picks Quick install")
+	assert.Contains(t, plain(m.View()), "How do you want to set up Blaxel?")
+}

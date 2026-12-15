@@ -256,8 +256,27 @@ func (m *model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			switch key.String() {
 			case "ctrl+c", "esc", "q":
 				return m, tea.Quit
-			case "up", "k", "down", "j", "tab", "shift+tab":
+			case "tab", "shift+tab":
 				m.pick = 1 - m.pick
+			// Past Custom install, down scrolls what Quick install adds when
+			// it is taller than the screen (View clamps the offset), and up
+			// scrolls back before it picks Quick install again.
+			case "down", "j":
+				if m.pick == 0 {
+					m.pick = 1
+				} else {
+					m.offset++
+				}
+			case "up", "k":
+				if m.offset > 0 {
+					m.offset--
+				} else {
+					m.pick = 0
+				}
+			case "pgdown", "ctrl+d":
+				m.offset += max(m.height/2, 1)
+			case "pgup", "ctrl+u":
+				m.offset = max(m.offset-max(m.height/2, 1), 0)
 			case "enter", " ":
 				if m.pick == 1 {
 					m.enterStep(0)
