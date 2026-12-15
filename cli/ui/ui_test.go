@@ -408,20 +408,19 @@ func TestPlanWithManyAgentsFitsAndScrolls(t *testing.T) {
 			for _, step := range []bool{false, true} {
 				m := manyAgents(t, n, 10)
 				if step {
-					// Custom install shows the agents as its first step.
-					m.steps = choiceGroups(m.setup.Items)
-					m.enterStep(0)
+					// Edit, opened from the review, shows the same list.
+					m.edit()
 				}
 				m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
-				label := fmt.Sprintf("%d agents at %dx%d, step %v", n, size[0], size[1], step)
+				label := fmt.Sprintf("%d agents at %dx%d, edit %v", n, size[0], size[1], step)
 				view := m.View()
 				assertFits(t, view, size[0], size[1], label)
 				if !step {
 					assert.Contains(t, plain(view), "Install", "%s: the button stays on screen", label)
 					assert.Contains(t, plain(view), "enter install", label)
 				} else {
-					assert.Contains(t, plain(view), "Next", "%s: the button stays on screen", label)
-					assert.Contains(t, plain(view), "STEP 1 OF", label)
+					assert.Contains(t, plain(view), "Done", "%s: the button stays on screen", label)
+					assert.Contains(t, plain(view), "enter done", label)
 				}
 				// Walk the cursor through every item: it must always be on screen.
 				for step := 0; step < len(m.toggles)+2; step++ {
@@ -604,24 +603,24 @@ func TestPlainOutputAsksTheQuestionYesByDefault(t *testing.T) {
 
 // The full-screen plan asks the same question: y or Enter installs, n skips
 // the coding agents and goes on.
-// Setup opens on a choice: Quick install takes everything selected, and
-// lists it; Custom install walks the groups one step at a time.
-func chooserModel(t *testing.T) *model {
+// Setup opens on the whole list, everything checked, under Install and
+// Edit: Install takes it as it is, Edit opens the checkboxes.
+func reviewModel(t *testing.T) *model {
 	t.Helper()
 	m := testModel(t, termenv.Ascii)
-	m.steps = choiceGroups(m.setup.Items)
-	m.mode = modeChoose
+	m.mode = modeReview
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
 	return m
 }
 
-func TestQuickInstallTakesEverythingShown(t *testing.T) {
-	m := chooserModel(t)
+func TestReviewInstallsEverythingShown(t *testing.T) {
+	m := reviewModel(t)
 	view := plain(m.View())
-	for _, text := range []string{"How do you want to set up Blaxel?", "Quick install", "recommended", "Custom install", "in 2 steps", "QUICK INSTALL ADDS", "Claude Code", "Agent skills", "enter install"} {
+	for _, text := range []string{"CODING AGENTS", "[✓] Claude Code", "[✓] Agent skills", "Install", "Edit", "enter install", "←→ choose"} {
 		assert.Contains(t, view, text)
 	}
-	assert.NotContains(t, view, "Shell", "what is already done is not something Quick install adds")
+	assert.NotContains(t, view, "›", "the review has no cursor in the list")
+	assert.NotContains(t, view, "↑↓ scroll", "nothing to scroll")
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	require.NotNil(t, cmd)
 	assert.Equal(t, running, m.phase)
@@ -632,73 +631,63 @@ func TestQuickInstallTakesEverythingShown(t *testing.T) {
 	}
 }
 
-func TestCustomInstallWalksTheGroups(t *testing.T) {
-	m := chooserModel(t)
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	assert.Contains(t, plain(m.View()), "enter next")
+func TestEditChangesTheReview(t *testing.T) {
+	m := reviewModel(t)
+	m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	assert.Contains(t, plain(m.View()), "enter edit")
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	require.Equal(t, modeStep, m.mode)
+	require.Equal(t, modeEdit, m.mode)
 	view := plain(m.View())
-	assert.Contains(t, view, "STEP 1 OF 2 · CODING AGENTS · 1 FOUND")
 	assert.Contains(t, view, "› [✓] Claude Code")
-	assert.NotContains(t, view, "Agent skills", "one group per step")
-	assert.Contains(t, view, "esc back")
+	assert.Contains(t, view, "Agent skills", "edit shows every group on one screen")
+	assert.Contains(t, view, "Done")
+	assert.Contains(t, view, "space check")
 
 	claude := m.toggles[0]
 	m.Update(tea.KeyMsg{Type: tea.KeySpace})
 	assert.False(t, claude.On)
-	assert.Contains(t, plain(m.View()), "› [ ] Claude Code")
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	view = plain(m.View())
-	assert.Contains(t, view, "STEP 2 OF 2 · BLAXEL")
-	assert.Contains(t, view, "Update", "the last step installs")
-
-	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	assert.Equal(t, 0, m.step, "esc goes back a step")
-	assert.False(t, claude.On, "going back keeps the choices")
-	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	assert.Equal(t, modeChoose, m.mode, "esc on the first step returns to the choice")
+	assert.Equal(t, modeReview, m.mode, "enter goes back to the review")
 	assert.Equal(t, planning, m.phase)
+	view = plain(m.View())
+	assert.Contains(t, view, "[ ] Claude Code", "the review shows the change")
+	assert.Equal(t, buttonInstall, m.button, "back on the review, Install is focused")
 
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	require.NotNil(t, cmd)
 	assert.Equal(t, running, m.phase)
 	assert.False(t, claude.On, "an unchecked agent stays out")
 }
 
-// A detail is cut to the room the [yes] switch leaves, ellipsis included.
-func TestItemLineFitsWithTheSwitch(t *testing.T) {
-	m := testModel(t, termenv.Ascii)
-	item := &Item{ID: "skills", Label: "Agent skills", Detail: strings.Repeat("a long detail ", 10), On: true}
-	for _, width := range []int{60, 80} {
-		line := plain(m.itemLine(item, true, width))
-		assert.LessOrEqual(t, lipgloss.Width(line), width, line)
-		assert.True(t, strings.HasSuffix(line, "…") || strings.HasSuffix(line, "..."), line)
-	}
+func TestEscInEditGoesBackAndEscInReviewQuits(t *testing.T) {
+	m := reviewModel(t)
+	m.Update(tea.KeyMsg{Runes: []rune("e"), Type: tea.KeyRunes})
+	require.Equal(t, modeEdit, m.mode)
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	assert.Equal(t, modeReview, m.mode)
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	require.NotNil(t, cmd)
+	assert.Equal(t, planning, m.phase, "quitting installs nothing")
 }
 
-// When what Quick install adds is taller than the screen, the arrows scroll
-// it, so nothing Enter approves stays out of sight.
-func TestQuickInstallListScrolls(t *testing.T) {
+// When the list is taller than the screen, the arrows scroll it, so nothing
+// Install approves stays out of sight.
+func TestReviewListScrolls(t *testing.T) {
 	m := manyAgents(t, 60, 0)
-	m.steps = choiceGroups(m.setup.Items)
-	m.mode = modeChoose
+	m.mode = modeReview
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	view := plain(m.View())
 	require.Contains(t, view, "more", "the screen says there is more below")
+	require.Contains(t, view, "↑↓ scroll")
 	require.NotContains(t, view, "Agent 60")
 	for range 100 {
 		m.Update(tea.KeyMsg{Type: tea.KeyDown})
 		view = plain(m.View())
 	}
 	assert.Contains(t, view, "Agent 60", "down reaches the end of the list")
-	assert.LessOrEqual(t, lipgloss.Height(m.View()), 24)
+	assertFits(t, m.View(), 80, 24, "scrolled review")
 	for range 100 {
 		m.Update(tea.KeyMsg{Type: tea.KeyUp})
-		m.View()
+		view = plain(m.View())
 	}
-	assert.Equal(t, 0, m.pick, "up scrolls back, then picks Quick install")
-	assert.Contains(t, plain(m.View()), "How do you want to set up Blaxel?")
+	assert.Contains(t, view, "Agent 01")
 }

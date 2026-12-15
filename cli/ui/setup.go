@@ -76,9 +76,8 @@ type Setup struct {
 	Items    []*Item
 	// Question asks for approval of the selected Consent items in plain
 	// output, yes by default: Enter or y installs them, n turns them off and
-	// goes on. The full screen asks instead: Quick install takes everything
-	// selected, Custom install walks the groups one step at a time, with a
-	// checkbox on each item.
+	// goes on. The full screen asks instead: it shows every item, checked,
+	// under Install and Edit, which opens the checkboxes.
 	Question string
 	// Tasks receives every item that can be toggled, mapped to whether it is on.
 	Tasks   func(chosen map[string]bool) []Task
@@ -552,18 +551,18 @@ const labelWidth = 14
 const markerWidth = 3
 
 type glyphs struct {
-	ok, fail, warn, pending, pointer, on, off, radioOn, radioOff, spark, done, todo string
-	frames                                                                          []string
+	ok, fail, warn, pending, pointer, on, off, spark, done, todo string
+	frames                                                       []string
 }
 
 // glyphsFor returns the symbols for a terminal. The Linux text console lacks
 // most of them.
 func glyphsFor(unicode bool) glyphs {
 	if !unicode {
-		return glyphs{ok: "+", fail: "x", warn: "!", pending: "-", pointer: ">", on: "[x]", off: "[ ]", radioOn: "(*)", radioOff: "( )", spark: "*", done: "#", todo: "-",
+		return glyphs{ok: "+", fail: "x", warn: "!", pending: "-", pointer: ">", on: "[x]", off: "[ ]", spark: "*", done: "#", todo: "-",
 			frames: []string{"|", "/", "-", "\\"}}
 	}
-	return glyphs{ok: "✓", fail: "✗", warn: "!", pending: "○", pointer: "›", on: "[✓]", off: "[ ]", radioOn: "◉", radioOff: "○", spark: "✦", done: "━", todo: "─",
+	return glyphs{ok: "✓", fail: "✗", warn: "!", pending: "○", pointer: "›", on: "[✓]", off: "[ ]", spark: "✦", done: "━", todo: "─",
 		frames: []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}}
 }
 

@@ -80,14 +80,13 @@ documentation. It then logs you in to Blaxel in your browser. The agents use
 that login through bl mcp, so they need no sign-in of their own.
 
 Changing a coding agent's configuration needs your approval. In a terminal,
-setup first asks how to set up Blaxel. Quick install, the default, adds
-everything it lists. Custom install goes through one step per group (coding
-agents, Blaxel, this machine) with a checkbox on each line, all checked: Space
-unchecks the line under the cursor (or checks it again), Enter goes to the next
-step and installs on the last one, Esc goes back. An unchecked agent gets
+setup shows everything it can add, all checked, with two buttons under the
+list: Install, the default, adds what is checked; Edit opens the list with a
+checkbox on each line, where Space unchecks the line under the cursor (or
+checks it again) and Enter or Esc goes back to Install. An unchecked agent gets
 nothing new. Unchecked Agent skills installs no skills; checked, it writes them
 to ~/.agents/skills, which several agents read, and refreshes them in the
-agents that already have them. Esc on the first screen quits and changes
+agents that already have them. Esc on the Install screen quits and changes
 nothing.
 Where the terminal cannot show that screen, setup asks "Add Blaxel to your
 coding agents? [Y/n]" instead: Enter or y adds them, n leaves them alone.

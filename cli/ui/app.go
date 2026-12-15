@@ -38,12 +38,19 @@ const (
 type planMode int
 
 const (
-	// The zero mode shows every group at once, when there is nothing to choose.
+	// The zero mode is the list with its checkboxes and an Install button.
 	_ planMode = iota
-	// modeChoose offers Quick install (everything selected) or Custom install.
-	modeChoose
-	// modeStep is one step of Custom install: one group and its checkboxes.
-	modeStep
+	// modeReview shows the whole list, everything checked at first, under
+	// two buttons: Install, and Edit to change what is checked.
+	modeReview
+	// modeEdit is the list with its checkboxes, opened from modeReview:
+	// Enter or Esc goes back to it.
+	modeEdit
+)
+
+const (
+	buttonInstall = iota
+	buttonEdit
 )
 
 type row struct {
@@ -69,9 +76,8 @@ type model struct {
 	cursor        int // index in toggles; len(toggles) is the button
 	toggles       []*Item
 	mode          planMode
-	steps         []string // the groups Custom install walks through
-	step          int      // the current step of Custom install
-	pick          int      // 0 Quick install, 1 Custom install
+	button        int  // the focused button on the review: install or edit
+	scrolling     bool // the body is taller than the screen and scrolls
 	rows          []*row
 	notes         []string
 	choice        *event
@@ -127,37 +133,15 @@ func newModel(s *Setup, renderer *lipgloss.Renderer, unicode bool) *model {
 		}
 	}
 	m.cursor = len(m.toggles)
-	m.steps = choiceGroups(s.Items)
-	if len(m.steps) > 0 {
-		m.mode = modeChoose
+	if len(m.toggles) > 0 {
+		m.mode = modeReview
 	}
 	return m
 }
 
-// choiceGroups are the groups with something to choose, in order.
-func choiceGroups(items []*Item) []string {
-	titles, groups := groupItems(items)
-	var steps []string
-	for _, title := range titles {
-		for _, item := range groups[title] {
-			if item.Done == "" {
-				steps = append(steps, title)
-				break
-			}
-		}
-	}
-	return steps
-}
-
-// enterStep shows step k of Custom install, the cursor on its first item.
-func (m *model) enterStep(k int) {
-	m.mode, m.step, m.offset, m.cursor = modeStep, k, 0, 0
-	m.toggles = nil
-	for _, item := range m.setup.Items {
-		if item.Group == m.steps[k] && item.Done == "" {
-			m.toggles = append(m.toggles, item)
-		}
-	}
+// edit opens the list with its checkboxes, the cursor on the first item.
+func (m *model) edit() {
+	m.mode, m.offset, m.cursor = modeEdit, 0, 0
 }
 
 func (m *model) Init() tea.Cmd {
@@ -252,56 +236,41 @@ func (m *model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.phase {
 	case planning:
 		switch m.mode {
-		case modeChoose:
+		case modeReview:
 			switch key.String() {
 			case "ctrl+c", "esc", "q":
 				return m, tea.Quit
-			case "tab", "shift+tab":
-				m.pick = 1 - m.pick
-			// Past Custom install, down scrolls what Quick install adds when
-			// it is taller than the screen (View clamps the offset), and up
-			// scrolls back before it picks Quick install again.
+			case "left", "h", "right", "l", "tab", "shift+tab":
+				m.button = 1 - m.button
+			// The list does not take the cursor here: the arrows scroll it
+			// when it is taller than the screen (View clamps the offset).
 			case "down", "j":
-				if m.pick == 0 {
-					m.pick = 1
-				} else {
-					m.offset++
-				}
+				m.offset++
 			case "up", "k":
-				if m.offset > 0 {
-					m.offset--
-				} else {
-					m.pick = 0
-				}
-			case "pgdown", "ctrl+d":
+				m.offset = max(m.offset-1, 0)
+			case "pgdown", "ctrl+d", " ":
 				m.offset += max(m.height/2, 1)
 			case "pgup", "ctrl+u":
 				m.offset = max(m.offset-max(m.height/2, 1), 0)
-			case "enter", " ":
-				if m.pick == 1 {
-					m.enterStep(0)
+			case "e":
+				m.edit()
+			case "i":
+				m.start()
+				return m, m.waitForEvent()
+			case "enter":
+				if m.button == buttonEdit {
+					m.edit()
 					return m, nil
 				}
 				m.start()
 				return m, m.waitForEvent()
 			}
 			return m, nil
-		case modeStep:
+		case modeEdit:
 			switch key.String() {
-			case "esc", "backspace":
-				if m.step > 0 {
-					m.enterStep(m.step - 1)
-				} else {
-					m.mode, m.offset = modeChoose, 0
-				}
+			case "esc", "enter":
+				m.mode, m.offset, m.button = modeReview, 0, buttonInstall
 				return m, nil
-			case "enter":
-				if m.step < len(m.steps)-1 {
-					m.enterStep(m.step + 1)
-					return m, nil
-				}
-				m.start()
-				return m, m.waitForEvent()
 			}
 		}
 		switch key.String() {
@@ -455,6 +424,7 @@ func (m *model) View() string {
 		return ""
 	}
 	width := m.columnWidth()
+	m.scrolling = false
 	body, anchor, pinned := m.screen(width)
 	headers := [][]string{m.header(m.width - 2), m.header(wordmarkSmallWidth), nil}
 	for _, header := range headers {
@@ -465,6 +435,7 @@ func (m *model) View() string {
 	}
 	// Too tall even without the wordmark: scroll the body, keeping the
 	// pinned lines and the keys in view.
+	m.scrolling = true
 	footer := m.footer(m.width - 2)
 	room := m.height - len(pinned) - 3
 	if pinned == nil {
@@ -481,18 +452,21 @@ func (m *model) View() string {
 func (m *model) screen(width int) (body []string, anchor int, pinned []string) {
 	switch m.phase {
 	case planning:
-		if m.mode == modeChoose {
-			action := m.action()
-			if m.pick == 1 {
-				action = "Next"
+		body, anchor = m.planLines(width)
+		if m.mode == modeReview {
+			buttons := []string{m.action(), "Edit"}
+			for i, label := range buttons {
+				buttons[i] = m.st.buttonIdle.Render(label)
+				if i == m.button {
+					buttons[i] = m.st.button.Render(label)
+				}
 			}
-			return m.chooseLines(width), -1, []string{center(m.st.button.Render(action), width)}
+			return body, -1, []string{center(strings.Join(buttons, "   "), width)}
 		}
 		// On the pinned button the list stays where it is (the top at first).
-		body, anchor = m.planLines(width)
 		action := m.action()
-		if m.mode == modeStep && m.step < len(m.steps)-1 {
-			action = "Next"
+		if m.mode == modeEdit {
+			action = "Done"
 		}
 		button := m.st.buttonIdle.Render(action)
 		if m.cursor == len(m.toggles) {
@@ -606,14 +580,11 @@ func (m *model) planLines(width int) (lines []string, cursorLine int) {
 	if m.cursor < len(m.toggles) {
 		current = m.toggles[m.cursor]
 	}
+	if m.mode == modeReview {
+		current = nil
+	}
 	titles, groups := groupItems(m.setup.Items)
 	heading := m.heading
-	if m.mode == modeStep {
-		titles = []string{m.steps[m.step]}
-		heading = func(title string) string {
-			return m.heading(fmt.Sprintf("Step %d of %d · %s", m.step+1, len(m.steps), title))
-		}
-	}
 	for i, title := range titles {
 		group := groups[title]
 		if i > 0 {
@@ -740,57 +711,6 @@ func joinNames(names []string) string {
 
 // action names what Enter does: install anything new, update what is
 // already installed, or finish when nothing is selected.
-// chooseLines offers Quick install or Custom install, and lists what Quick
-// install adds, so that choosing it is choosing something seen.
-func (m *model) chooseLines(width int) []string {
-	lines := []string{m.st.title.Render("How do you want to set up Blaxel?"), ""}
-	steps := "steps"
-	if len(m.steps) == 1 {
-		steps = "step"
-	}
-	for i, option := range []struct{ label, note, detail string }{
-		{"Quick install", "recommended", "Adds everything listed below."},
-		{"Custom install", "", fmt.Sprintf("Choose what to add, in %d %s.", len(m.steps), steps)},
-	} {
-		pointer, radio, label := "  ", m.st.muted.Render(m.glyph.radioOff), m.st.muted.Render(option.label)
-		if i == m.pick {
-			pointer, radio, label = m.st.accent.Render(m.glyph.pointer)+" ", m.st.ok.Render(m.glyph.radioOn), m.st.title.Render(option.label)
-		}
-		line := pointer + radio + " " + label
-		if option.note != "" {
-			line += "  " + m.st.muted.Render(option.note)
-		}
-		lines = append(lines, line, "      "+m.st.muted.Render(option.detail))
-	}
-	lines = append(lines, "", m.heading("Quick install adds"))
-	titles, groups := groupItems(m.setup.Items)
-	added := false
-	for _, title := range titles {
-		var names []string
-		for _, item := range groups[title] {
-			if item.Done == "" && item.On {
-				names = append(names, item.Label)
-			}
-		}
-		if len(names) == 0 {
-			continue
-		}
-		added = true
-		name, _, _ := strings.Cut(title, " · ")
-		room := max(width-labelWidth-3, 10)
-		for j, part := range wrap(strings.Join(names, ", "), room, room, false) {
-			if j > 0 {
-				name = ""
-			}
-			lines = append(lines, "  "+padRight(name, labelWidth)+" "+m.st.muted.Render(part))
-		}
-	}
-	if !added {
-		lines = append(lines, "  "+m.st.muted.Render("nothing new"))
-	}
-	return lines
-}
-
 func (m *model) action() string {
 	action := "Done"
 	for _, item := range m.setup.Items {
@@ -967,18 +887,18 @@ func (m *model) footer(width int) string {
 	switch m.phase {
 	case planning:
 		switch m.mode {
-		case modeChoose:
-			action := m.action()
-			if m.pick == 1 {
-				action = "next"
+		case modeReview:
+			action := strings.ToLower(m.action())
+			if m.button == buttonEdit {
+				action = "edit"
 			}
-			keys = []string{key("enter", strings.ToLower(action)), key("↑↓", "choose"), key("esc", "quit")}
-		case modeStep:
-			action := m.action()
-			if m.step < len(m.steps)-1 {
-				action = "next"
+			keys = []string{key("enter", action), key("←→", "choose")}
+			if m.scrolling {
+				keys = append(keys, key("↑↓", "scroll"))
 			}
-			keys = []string{key("enter", strings.ToLower(action)), key("space", "check"), key("↑↓", "move"), key("esc", "back")}
+			keys = append(keys, key("esc", "quit"))
+		case modeEdit:
+			keys = []string{key("space", "check"), key("↑↓", "move"), key("enter", "done")}
 		default:
 			keys = []string{key("enter", strings.ToLower(m.action())), key("space", "check"), key("↑↓", "move"), key("esc", "quit")}
 		}
