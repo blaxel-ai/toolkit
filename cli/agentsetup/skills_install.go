@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -59,14 +60,29 @@ func installDetectedSkills(ctx context.Context) (SkillsInstallResult, error) {
 
 // InstallSkillsFor installs the skills to ~/.agents/skills and the given agents.
 func InstallSkillsFor(ctx context.Context, selected []SkillsAgent) (SkillsInstallResult, error) {
-	return installSkillsForMode(ctx, selected, false)
+	return installSkillsForMode(ctx, selected, explicitInstall)
 }
 
 func InstallSkillsForSafely(ctx context.Context, selected []SkillsAgent) (SkillsInstallResult, error) {
-	return installSkillsForMode(ctx, selected, true)
+	return installSkillsForMode(ctx, selected, conservativeInstall)
 }
 
-func installSkillsForMode(ctx context.Context, selected []SkillsAgent, conservative bool) (SkillsInstallResult, error) {
+// UpdateInstalledSkills refreshes, in the selected agents, only the Blaxel
+// skills the skills lock still records: a skill the user removed stays
+// removed, and a home without Blaxel skills gets none.
+func UpdateInstalledSkills(ctx context.Context, selected []SkillsAgent) (SkillsInstallResult, error) {
+	return installSkillsForMode(ctx, selected, updateOnly)
+}
+
+// The install modes. A conservative install keeps local edits; an update
+// also installs nothing the skills lock does not record.
+const (
+	explicitInstall = iota
+	conservativeInstall
+	updateOnly
+)
+
+func installSkillsForMode(ctx context.Context, selected []SkillsAgent, mode int) (SkillsInstallResult, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return SkillsInstallResult{}, err
@@ -78,7 +94,11 @@ func installSkillsForMode(ctx context.Context, selected []SkillsAgent, conservat
 	var result SkillsInstallResult
 	err = withSkillsUpdateLock(ctx, home, true, func() error {
 		var err error
-		result, err = installNonmanifestSkillsUnlocked(archive, home, os.Getenv, selected, time.Now(), conservative)
+		var only map[string]bool
+		if mode == updateOnly {
+			only = installedSkillsSet(home, os.Getenv)
+		}
+		result, err = installNonmanifestSkillsUnlocked(archive, home, os.Getenv, selected, time.Now(), mode != explicitInstall, only)
 		return err
 	})
 	return result, err
@@ -87,8 +107,8 @@ func installSkillsForMode(ctx context.Context, selected []SkillsAgent, conservat
 // installNonmanifestSkillsUnlocked installs an archive that has no bundle
 // revision. Skills swapped before a later failure still lose their recorded
 // revision, so the automatic check does not treat them as already applied.
-func installNonmanifestSkillsUnlocked(archive []byte, home string, env func(string) string, selected []SkillsAgent, now time.Time, conservative bool) (SkillsInstallResult, error) {
-	result, err := installSkillsArchiveUnlocked(archive, home, env, selected, now, conservative)
+func installNonmanifestSkillsUnlocked(archive []byte, home string, env func(string) string, selected []SkillsAgent, now time.Time, conservative bool, only map[string]bool) (SkillsInstallResult, error) {
+	result, err := installSkillsSubsetUnlocked(archive, home, env, selected, now, conservative, only)
 	if invalidateErr := invalidateSkillsBundleRevision(home, result.Skills); err == nil {
 		err = invalidateErr
 	}
@@ -425,16 +445,35 @@ func InstallSkillsArchive(archive []byte, home string, env func(string) string, 
 	var result SkillsInstallResult
 	err := withSkillsUpdateLock(ctx, home, true, func() error {
 		var err error
-		result, err = installNonmanifestSkillsUnlocked(archive, home, env, selected, now, false)
+		result, err = installNonmanifestSkillsUnlocked(archive, home, env, selected, now, false, nil)
 		return err
 	})
 	return result, err
 }
 
 func installSkillsArchiveUnlocked(archive []byte, home string, env func(string) string, selected []SkillsAgent, now time.Time, conservative bool) (result SkillsInstallResult, err error) {
+	return installSkillsSubsetUnlocked(archive, home, env, selected, now, conservative, nil)
+}
+
+// installedSkillsSet is the Blaxel skills the skills lock records, for an
+// update that must not bring back a skill the user removed.
+func installedSkillsSet(home string, env func(string) string) map[string]bool {
+	only := map[string]bool{}
+	for _, name := range InstalledBlaxelSkills(home, env) {
+		only[name] = true
+	}
+	return only
+}
+
+// installSkillsSubsetUnlocked installs the archive's skills, or with only
+// set, just the ones it names.
+func installSkillsSubsetUnlocked(archive []byte, home string, env func(string) string, selected []SkillsAgent, now time.Time, conservative bool, only map[string]bool) (result SkillsInstallResult, err error) {
 	skills, err := readSkillsArchive(archive)
 	if err != nil {
 		return SkillsInstallResult{}, err
+	}
+	if only != nil {
+		skills = slices.DeleteFunc(skills, func(skill archivedSkill) bool { return !only[skill.name] })
 	}
 	paths := NewSkillsAgentPaths(home, env)
 	canonicalBase := filepath.Join(home, ".agents", "skills")

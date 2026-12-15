@@ -406,7 +406,8 @@ in_home() {
 # setup_mode decides how bl setup runs: "interactive" on a terminal, "agent"
 # when a coding agent runs the installer without one (outside CI: the defaults,
 # then the browser login for the person), "yes" with the defaults when
-# BL_INSTALL_SETUP=true, or "" to only print the next step.
+# BL_INSTALL_SETUP=true, BL_INSTALL_SKILLS=true or BL_INSTALL_MCP=true, or "" to
+# only print the next step.
 setup_mode() {
   SETUP_MODE=""
   [ "${BL_INSTALL_SETUP:-}" != "false" ] || return 0
@@ -418,7 +419,7 @@ setup_mode() {
   # Releases before bl setup existed (VERSION=...) leave it to the user.
   "$BINDIR/$BINARY" setup --help >/dev/null 2>&1 || return 0
   forced=""
-  if [ "${BL_INSTALL_SETUP:-}" = "true" ] || [ "${BL_INSTALL_SKILLS:-}" = "true" ]; then
+  if [ "${BL_INSTALL_SETUP:-}" = "true" ] || [ "${BL_INSTALL_SKILLS:-}" = "true" ] || [ "${BL_INSTALL_MCP:-}" = "true" ]; then
     forced=1
   fi
   [ -n "$forced" ] || ! is_ci || return 0

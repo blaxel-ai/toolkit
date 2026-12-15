@@ -100,6 +100,11 @@ name="explicit setup passes along the skills opt-out"
 run CLAUDECODE=1 BL_INSTALL_SETUP=true BL_INSTALL_SKILLS=false
 has '^setup --yes .*BL_INSTALL_SKILLS=false'; has '^login'; pass
 
+name="BL_INSTALL_MCP=true alone runs setup without a terminal, even in CI"
+run BL_INSTALL_MCP=true; has '^setup --yes .*BL_INSTALL_MCP=true'; lacks '^login'; pass
+run CI=true BL_INSTALL_MCP=true; has '^setup --yes .*BL_INSTALL_MCP=true'; lacks '^login'; pass
+run BL_INSTALL_SETUP=false BL_INSTALL_MCP=true; untouched; pass
+
 name="the MCP opt-out reaches setup"
 run CLAUDECODE=1 BL_INSTALL_MCP=false; has '^setup --yes .*BL_INSTALL_MCP=false'; pass
 

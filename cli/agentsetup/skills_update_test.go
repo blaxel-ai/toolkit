@@ -567,3 +567,40 @@ func TestSkillsUpdaterAddsNoSkillsToNewAgents(t *testing.T) {
 	assert.NoDirExists(t, filepath.Join(home, ".claude", "skills"))
 	assert.NoDirExists(t, filepath.Join(home, ".pi", "agent", "skills"))
 }
+
+// A skill the user removed, folder, link and lock entry, stays removed: an
+// update refreshes only what the skills lock still records.
+func TestSkillsUpdaterKeepsRemovedSkillsRemoved(t *testing.T) {
+	home := resolvedTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))
+	claude, ok := FindSkillsAgent("claude-code")
+	require.True(t, ok)
+	_, err := InstallSkillsArchive(buildSkillsArchive(t, testSkillsEntries()), home, noEnv, []SkillsAgent{claude}, time.Now())
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(filepath.Join(home, ".agents", "skills", "blaxel-sdk")))
+	require.NoError(t, os.Remove(filepath.Join(home, ".claude", "skills", "blaxel-sdk")))
+	lockFile := SkillsLockPath(home, noEnv)
+	lock := readLock(t, lockFile)
+	delete(lock["skills"].(map[string]any), "blaxel-sdk")
+	encoded, err := json.Marshal(lock)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(lockFile, encoded, 0o644))
+
+	entries := testSkillsEntries()
+	entries[1].body = skillManifest("blaxel-cli") + "Updated.\n"
+	updated := buildSkillsArchive(t, entries)
+	manifest := updateManifest(updated, strings.Repeat("f", 40))
+	updater := fixtureUpdater(t, home, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/manifest" {
+			_ = json.NewEncoder(w).Encode(manifest)
+		} else {
+			_, _ = w.Write(updated)
+		}
+	}))
+	require.NoError(t, updater.check(context.Background(), true))
+	assert.Contains(t, readTestFile(t, filepath.Join(home, ".agents", "skills", "blaxel-cli", "SKILL.md")), "Updated.")
+	assert.NoDirExists(t, filepath.Join(home, ".agents", "skills", "blaxel-sdk"))
+	assert.NoFileExists(t, filepath.Join(home, ".claude", "skills", "blaxel-sdk"))
+	assert.Equal(t, []string{"blaxel-cli"}, InstalledBlaxelSkills(home, noEnv))
+}
+

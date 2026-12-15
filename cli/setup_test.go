@@ -990,3 +990,38 @@ func TestSetupSelectsEverythingWhenTheUserCanApprove(t *testing.T) {
 		})
 	}
 }
+
+// BL_INSTALL_MCP=true alone approves MCP, not skills: setup refreshes the
+// skills where they are and adds them to no other agent.
+func TestSetupMCPOptInAddsNoSkills(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".cursor"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))
+	seedInstalledSkills(t, home, "blaxel-cli")
+	recorder := &setupRecorder{}
+	options := testSetupOptions(t, home, map[string]string{installerEnv: "1", mcpInstallEnv: "true"}, recorder)
+	require.NoError(t, runSetup(context.Background(), options))
+	for _, targets := range recorder.skillsAgents {
+		assert.NotContains(t, targets, "claude-code")
+	}
+	assert.NotNil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"), "MCP was approved")
+}
+
+// BL_INSTALL_SKILLS=true alone approves skills, not MCP: switching Cursor's
+// own outdated entry adds no MCP server to another agent.
+func TestSetupSkillsOptInAddsNoMCP(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))
+	seedInstalledSkills(t, home, "blaxel-cli")
+	writeTestFile(t, filepath.Join(home, ".cursor", "mcp.json"),
+		`{"mcpServers":{"blaxel":{"url":"https://api.blaxel.ai/v0/mcp"},"blaxel-docs":{"url":"`+agentsetup.DocsMCPURL+`"}}}`)
+	recorder := &setupRecorder{}
+	options := testSetupOptions(t, home, map[string]string{installerEnv: "1", agentsetup.SkillsInstallEnv: "true"}, recorder)
+	require.NoError(t, runSetup(context.Background(), options))
+	assert.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"))
+	assert.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel-docs"))
+	command, _ := agentsetup.EntryCommand(agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel"))
+	assert.Equal(t, testResourceServer.Command[0], command, "Cursor's own entry is switched")
+	require.NotEmpty(t, recorder.skillsAgents)
+	assert.Contains(t, recorder.skillsAgents[0], "claude-code", "skills were approved")
+}

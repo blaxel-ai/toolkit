@@ -631,11 +631,16 @@ func chosenAgents(plan setupPlan, chosen map[string]bool) []agentsetup.SkillsAge
 // servers install in parallel; the browser login comes last.
 func setupTasks(options setupOptions, plan setupPlan, chosen map[string]bool, outcome *setupOutcome) []ui.Task {
 	agents := chosenAgents(plan, chosen)
+	// Each component keeps to its own approval: a run that may add MCP but not
+	// skills (BL_INSTALL_MCP=true alone) refreshes the skills only where they
+	// are, and the reverse switches only each agent's own outdated entries.
+	optSkills, optMCP := setupOptIns(options)
 	// Updating the skills also refreshes the agents that already have them:
 	// where links are unavailable (Windows), their folders are copies.
 	var skillsAgents []agentsetup.SkillsAgent
 	for _, agent := range plan.agents {
-		if (chosen["agent:"+agent.ID] || plan.status[agent.ID].skills) && !plan.status[agent.ID].noSkills {
+		status := plan.status[agent.ID]
+		if (status.skills || (optSkills && chosen["agent:"+agent.ID])) && !status.noSkills {
 			skillsAgents = append(skillsAgents, agent)
 		}
 	}
@@ -666,6 +671,13 @@ func setupTasks(options setupOptions, plan setupPlan, chosen map[string]bool, ou
 		servers = append(servers, options.documentsServer)
 	}
 	for _, agent := range agents {
+		servers := servers
+		if !optMCP {
+			outdated := plan.status[agent.ID].outdated
+			servers = slices.DeleteFunc(slices.Clone(servers), func(server agentsetup.MCPServer) bool {
+				return !slices.Contains(outdated, server.Name)
+			})
+		}
 		target, ok := agentsetup.MCPTargets[agent.ID]
 		if !ok || !slices.ContainsFunc(servers, target.Takes) {
 			continue
@@ -883,7 +895,12 @@ func refreshSetup(options setupOptions) {
 	options.home, options.env, options.out = home, os.Getenv, os.Stderr
 	options.mcp = agentsetup.NewMCPEnv(home)
 	options.resourceServer, options.documentsServer = agentsetup.ResourceMCPServer(bl), agentsetup.DocsMCPServer()
-	options.installSkills = agentsetup.InstallSkillsForSafely
+	// Without the =true opt-in, a refresh updates only the skills still
+	// installed: one the user removed stays removed.
+	options.installSkills = agentsetup.UpdateInstalledSkills
+	if agentsetup.AutomaticInstallOptedIn(options.env, agentsetup.SkillsInstallEnv) {
+		options.installSkills = agentsetup.InstallSkillsForSafely
+	}
 	runSetupRefresh(context.Background(), options)
 }
 
