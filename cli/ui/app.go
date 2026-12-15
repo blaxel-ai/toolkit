@@ -550,7 +550,7 @@ func (m *model) itemLine(item *Item, focused bool, width int) string {
 		pointer = m.st.accent.Render(m.glyph.pointer) + " "
 	}
 	marker, label := m.marker(item, focused)
-	return pointer + marker + " " + padRight(label, labelWidth) + " " + m.st.muted.Render(truncate(item.Detail, width-labelWidth-5))
+	return pointer + marker + " " + padRight(label, labelWidth) + " " + m.st.muted.Render(truncate(item.Detail, width-labelWidth-markerWidth-4))
 }
 
 // marker is an item's switch, yes or no, or a check for what is already

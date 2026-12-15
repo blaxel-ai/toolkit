@@ -620,3 +620,14 @@ func TestAppShowsYesNoSwitches(t *testing.T) {
 	assert.Equal(t, running, m.phase)
 	assert.False(t, first.On, "a switch set to no stays off")
 }
+
+// A detail is cut to the room the [yes] switch leaves, ellipsis included.
+func TestItemLineFitsWithTheSwitch(t *testing.T) {
+	m := testModel(t, termenv.Ascii)
+	item := &Item{ID: "skills", Label: "Agent skills", Detail: strings.Repeat("a long detail ", 10), On: true}
+	for _, width := range []int{60, 80} {
+		line := plain(m.itemLine(item, true, width))
+		assert.LessOrEqual(t, lipgloss.Width(line), width, line)
+		assert.True(t, strings.HasSuffix(line, "…") || strings.HasSuffix(line, "..."), line)
+	}
+}
