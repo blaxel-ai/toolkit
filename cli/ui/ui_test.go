@@ -691,3 +691,16 @@ func TestReviewListScrolls(t *testing.T) {
 	}
 	assert.Contains(t, view, "Agent 01")
 }
+
+// A list that fits does not scroll, so the arrows leave no hidden offset
+// behind for a later, smaller screen.
+func TestReviewThatFitsKeepsNoOffset(t *testing.T) {
+	m := reviewModel(t)
+	m.View()
+	for range 5 {
+		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+		m.View()
+	}
+	assert.Equal(t, 0, m.offset)
+}

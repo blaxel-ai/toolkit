@@ -243,13 +243,18 @@ func (m *model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			case "left", "h", "right", "l", "tab", "shift+tab":
 				m.button = 1 - m.button
 			// The list does not take the cursor here: the arrows scroll it
-			// when it is taller than the screen (View clamps the offset).
+			// only while it is taller than the screen (View clamps the
+			// offset), so no hidden offset builds up while it fits.
 			case "down", "j":
-				m.offset++
+				if m.scrolling {
+					m.offset++
+				}
 			case "up", "k":
 				m.offset = max(m.offset-1, 0)
 			case "pgdown", "ctrl+d", " ":
-				m.offset += max(m.height/2, 1)
+				if m.scrolling {
+					m.offset += max(m.height/2, 1)
+				}
 			case "pgup", "ctrl+u":
 				m.offset = max(m.offset-max(m.height/2, 1), 0)
 			case "e":
@@ -430,6 +435,7 @@ func (m *model) View() string {
 	for _, header := range headers {
 		view := m.compose(header, body, pinned, m.footer(m.width-2), width)
 		if lipgloss.Height(view) <= m.height {
+			m.offset = 0
 			return m.place(view)
 		}
 	}
