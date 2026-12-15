@@ -166,7 +166,10 @@ func testSetupOptions(t *testing.T, home string, env map[string]string, recorder
 		t.Cleanup(func() { _ = output.Close() })
 		recorder.output = output
 	}
+	// --yes, typed by the user, approves the plan: most tests exercise what
+	// setup does once approved. TestSetupAddsNothingWithoutApproval covers the rest.
 	return setupOptions{
+		yes:  true,
 		home: home,
 		env:  func(key string) string { return env[key] },
 		out:  recorder.output,
@@ -674,28 +677,85 @@ func TestRefreshCapabilityCheckHasNoSetupSideEffects(t *testing.T) {
 	assert.True(t, cmd.Flags().Lookup("refresh-check").Hidden)
 }
 
-func TestRefreshUpdatesSkillsAndNewAgentsWithoutLogin(t *testing.T) {
+// seedInstalledSkills records Blaxel skills as an earlier setup left them in
+// ~/.agents/skills, which universal agents such as Cursor and Codex read.
+func seedInstalledSkills(t *testing.T, home string, names ...string) {
+	t.Helper()
+	var entries []string
+	for _, name := range names {
+		writeTestFile(t, filepath.Join(home, ".agents", "skills", name, "SKILL.md"), skillManifest(name))
+		entries = append(entries, `"`+name+`":{"source":"blaxel-ai/agent-skills"}`)
+	}
+	writeTestFile(t, filepath.Join(home, ".agents", ".skill-lock.json"), `{"version":3,"skills":{`+strings.Join(entries, ",")+`}}`)
+}
+
+const hostedCursorConfig = `{"mcpServers":{"blaxel":{"url":"https://api.blaxel.ai/v0/mcp"}}}`
+
+// Nobody approves an automatic refresh, so it never adds Blaxel anywhere new.
+func TestRefreshAddsNothingWhenNothingIsInstalled(t *testing.T) {
 	home := t.TempDir()
+	for _, dir := range []string{".claude", ".codex", ".cursor", ".pi/agent"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(home, dir), 0755))
+	}
+	recorder := &setupRecorder{}
+	options := testSetupOptions(t, home, map[string]string{}, recorder)
+	runSetupRefresh(context.Background(), options)
+	assert.Empty(t, recorder.skillsAgents)
+	for _, agent := range []string{"claude-code", "codex", "cursor"} {
+		assert.Nil(t, agentsetup.MCPTargets[agent].Entry(options.mcp, "blaxel"), agent)
+		assert.Nil(t, agentsetup.MCPTargets[agent].Entry(options.mcp, "blaxel-docs"), agent)
+	}
+	assert.NoDirExists(t, filepath.Join(home, ".agents"))
+	assert.Empty(t, strings.TrimSpace(recorder.text(t)), "nothing to refresh, nothing to say")
+}
+
+func TestRefreshUpdatesOnlyWhatIsInstalled(t *testing.T) {
+	home := resolvedTempDir(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))
 	recorder := &setupRecorder{}
 	options := testSetupOptions(t, home, map[string]string{}, recorder)
 	archive := buildSkillsArchive(t, testSkillsEntries())
+	claude, _ := agentsetup.FindSkillsAgent("claude-code")
+	_, err := agentsetup.InstallSkillsArchive(archive, home, options.env, []agentsetup.SkillsAgent{claude}, time.Now())
+	require.NoError(t, err)
 	options.installSkills = func(_ context.Context, agents []agentsetup.SkillsAgent) (agentsetup.SkillsInstallResult, error) {
+		targets, _ := agentsetup.SkillsTargets(agents)
+		recorder.skillsAgents = append(recorder.skillsAgents, targets)
 		return agentsetup.InstallSkillsArchive(archive, home, options.env, agents, time.Now())
 	}
-	runSetupRefresh(context.Background(), options)
+	// Agents installed since the earlier setup: one with skills only, and
+	// Cursor, which has an entry the earlier setup wrote and lacks the docs.
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0755))
+	writeTestFile(t, filepath.Join(home, ".cursor", "mcp.json"), hostedCursorConfig)
 	manifest := filepath.Join(home, ".agents", "skills", "blaxel-cli", "SKILL.md")
 	writeTestFile(t, manifest, "outdated skill")
-	require.NoError(t, os.MkdirAll(filepath.Join(home, ".codex"), 0755))
+
 	runSetupRefresh(context.Background(), options)
 	assert.Equal(t, skillManifest("blaxel-cli"), readTestFile(t, manifest))
-	command, args := agentsetup.EntryCommand(agentsetup.MCPTargets["codex"].Entry(options.mcp, "blaxel"))
-	assert.Equal(t, testResourceServer.Command[0], command)
+	assert.Equal(t, [][]string{{"universal", "claude-code"}}, recorder.skillsAgents, "only agents that have the skills")
+	assert.NoDirExists(t, filepath.Join(home, ".pi", "agent", "skills", "blaxel-cli"))
+	command, args := agentsetup.EntryCommand(agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel"))
+	assert.Equal(t, testResourceServer.Command[0], command, "an entry the earlier setup wrote is switched to bl mcp")
 	assert.Equal(t, []string{"mcp"}, args)
-	assert.NotNil(t, agentsetup.MCPTargets["codex"].Entry(options.mcp, "blaxel-docs"))
+	assert.Nil(t, agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel-docs"), "a missing server is not added")
+	assert.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"))
 	assert.Empty(t, recorder.logins)
 	assert.Empty(t, recorder.tracking)
-	assert.Len(t, strings.Split(strings.TrimSpace(recorder.text(t)), "\n"), 2, "one summary per refresh")
+	assert.Len(t, strings.Split(strings.TrimSpace(recorder.text(t)), "\n"), 1, "one summary per refresh")
+}
+
+// BL_INSTALL_SKILLS=true and BL_INSTALL_MCP=true opt in to adding Blaxel to
+// every detected agent from an automatic refresh.
+func TestRefreshAddsEverywhereWhenOptedIn(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".codex"), 0755))
+	recorder := &setupRecorder{}
+	options := testSetupOptions(t, home, map[string]string{agentsetup.SkillsInstallEnv: "true", mcpInstallEnv: "true"}, recorder)
+	runSetupRefresh(context.Background(), options)
+	assert.Len(t, recorder.skillsAgents, 1)
+	assert.NotNil(t, agentsetup.MCPTargets["codex"].Entry(options.mcp, "blaxel"))
+	assert.NotNil(t, agentsetup.MCPTargets["codex"].Entry(options.mcp, "blaxel-docs"))
+	assert.Empty(t, recorder.logins)
 }
 
 func TestRefreshMigratesOwnedEntriesAndKeepsCustomAndPluginServers(t *testing.T) {
@@ -719,11 +779,12 @@ func TestRefreshMigratesOwnedEntriesAndKeepsCustomAndPluginServers(t *testing.T)
 	assert.Equal(t, []string{"mcp"}, args)
 	assert.Equal(t, custom, agentsetup.MCPTargets["gemini-cli"].Entry(options.mcp, "blaxel"))
 	assert.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"))
-	assert.NotNil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel-docs"))
+	assert.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel-docs"), "refresh adds no server")
+	assert.Nil(t, agentsetup.MCPTargets["gemini-cli"].Entry(options.mcp, "blaxel-docs"), "refresh adds no server")
 	assert.Contains(t, readTestFile(t, filepath.Join(home, ".cursor", "mcp.json")), `"command": "custom"`)
 	assert.Equal(t, pluginConfig, readTestFile(t, filepath.Join(plugin, ".mcp.json")))
 	assert.Contains(t, recorder.text(t), "1 migrated")
-	assert.Contains(t, recorder.text(t), "1 from plugins")
+	assert.Contains(t, recorder.text(t), "1 kept")
 }
 
 func TestRefreshHonorsIndependentOptOutsAndCI(t *testing.T) {
@@ -743,15 +804,21 @@ func TestRefreshHonorsIndependentOptOutsAndCI(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			home := t.TempDir()
-			require.NoError(t, os.MkdirAll(filepath.Join(home, ".cursor"), 0755))
+			seedInstalledSkills(t, home, "blaxel-cli")
+			writeTestFile(t, filepath.Join(home, ".cursor", "mcp.json"), hostedCursorConfig)
 			recorder := &setupRecorder{}
 			options := testSetupOptions(t, home, test.env, recorder)
 			runSetupRefresh(context.Background(), options)
 			assert.Equal(t, test.skills, len(recorder.skillsAgents) > 0)
-			assert.Equal(t, test.mcp, agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel") != nil)
+			command, _ := agentsetup.EntryCommand(agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel"))
+			assert.Equal(t, test.mcp, command == testResourceServer.Command[0])
 			assert.Empty(t, recorder.logins)
 			assert.Empty(t, recorder.tracking)
-			assert.Len(t, strings.Split(strings.TrimSpace(recorder.text(t)), "\n"), 1)
+			if test.skills || test.mcp {
+				assert.Len(t, strings.Split(strings.TrimSpace(recorder.text(t)), "\n"), 1)
+			} else {
+				assert.Empty(t, strings.TrimSpace(recorder.text(t)))
+			}
 		})
 	}
 }
@@ -760,10 +827,11 @@ func TestRefreshKeepsManagedSkillsAndContinuesAfterDownloadFailure(t *testing.T)
 	for _, offline := range []bool{false, true} {
 		t.Run(map[bool]string{false: "managed", true: "offline"}[offline], func(t *testing.T) {
 			home, external := t.TempDir(), t.TempDir()
+			seedInstalledSkills(t, home, "blaxel-sdk")
 			manifest := skillManifest("blaxel-cli") + "Local content.\n"
 			writeTestFile(t, filepath.Join(external, "SKILL.md"), manifest)
 			managedSkillLink(t, external, filepath.Join(home, ".agents", "skills", "blaxel-cli"))
-			require.NoError(t, os.MkdirAll(filepath.Join(home, ".cursor"), 0755))
+			writeTestFile(t, filepath.Join(home, ".cursor", "mcp.json"), hostedCursorConfig)
 			env := map[string]string{}
 			if offline {
 				env["SKILLS_OFFLINE"] = "1"
@@ -777,7 +845,8 @@ func TestRefreshKeepsManagedSkillsAndContinuesAfterDownloadFailure(t *testing.T)
 			}
 			runSetupRefresh(context.Background(), options)
 			assert.Equal(t, manifest, readTestFile(t, filepath.Join(external, "SKILL.md")))
-			assert.NotNil(t, agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel"))
+			command, _ := agentsetup.EntryCommand(agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel"))
+			assert.Equal(t, testResourceServer.Command[0], command)
 			if offline {
 				assert.Contains(t, recorder.text(t), "1 problem; retry with bl setup")
 			} else {
@@ -794,7 +863,7 @@ func TestRefreshContinuesAfterAnAgentConfigFailure(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".codex"), 0755))
 	writeTestFile(t, filepath.Join(home, ".claude.json"), "broken configuration")
 	recorder := &setupRecorder{}
-	options := testSetupOptions(t, home, map[string]string{agentsetup.SkillsInstallEnv: "false"}, recorder)
+	options := testSetupOptions(t, home, map[string]string{agentsetup.SkillsInstallEnv: "false", mcpInstallEnv: "true"}, recorder)
 	runSetupRefresh(context.Background(), options)
 	assert.Equal(t, "broken configuration", readTestFile(t, filepath.Join(home, ".claude.json")))
 	assert.NotNil(t, agentsetup.MCPTargets["codex"].Entry(options.mcp, "blaxel"))
@@ -808,7 +877,7 @@ func TestSkillsSavedOptOutKeepsAutomaticRefreshMCPIndependent(t *testing.T) {
 	enabled := false
 	require.NoError(t, agentsetup.WriteSkillsUpdateState(home, agentsetup.SkillsUpdateState{AutoUpdate: &enabled}))
 	recorder := &setupRecorder{}
-	options := testSetupOptions(t, home, map[string]string{agentsetup.SkillsInstallEnv: "true"}, recorder)
+	options := testSetupOptions(t, home, map[string]string{agentsetup.SkillsInstallEnv: "true", mcpInstallEnv: "true"}, recorder)
 	runSetupRefresh(context.Background(), options)
 	assert.Empty(t, recorder.skillsAgents, "saved preference wins over automatic installer refresh")
 	assert.NotNil(t, agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel"), "MCP refresh remains independent")
@@ -820,7 +889,7 @@ func TestRefreshSlowSkillsDownloadLeavesMCPItsOwnDeadline(t *testing.T) {
 	home := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))
 	recorder := &setupRecorder{}
-	options := testSetupOptions(t, home, map[string]string{"PATH_HAS_claude": ""}, recorder)
+	options := testSetupOptions(t, home, map[string]string{"PATH_HAS_claude": "", agentsetup.SkillsInstallEnv: "true", mcpInstallEnv: "true"}, recorder)
 	ran := 0
 	options.mcp.Run = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
 		ran++
@@ -840,4 +909,124 @@ func TestRefreshSlowSkillsDownloadLeavesMCPItsOwnDeadline(t *testing.T) {
 	assert.Positive(t, ran)
 	assert.Contains(t, recorder.text(t), "skills unavailable")
 	assert.NotContains(t, recorder.text(t), "2 problems")
+}
+
+// Writing to a coding agent needs the user's approval. Runs nobody can approve
+// add nothing to agents, and say how to approve.
+func TestSetupAddsNothingWithoutApproval(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		env  map[string]string
+		yes  bool
+	}{
+		{"no terminal, no --yes", map[string]string{}, false},
+		{"installer without a terminal", map[string]string{installerEnv: "1"}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			home := t.TempDir()
+			for _, dir := range []string{".claude", ".cursor", ".pi/agent"} {
+				require.NoError(t, os.MkdirAll(filepath.Join(home, dir), 0755))
+			}
+			recorder := &setupRecorder{}
+			options := testSetupOptions(t, home, test.env, recorder)
+			options.yes = test.yes
+			plan, err := newSetupPlan(options)
+			require.NoError(t, err)
+			for _, item := range setupItems(options, plan) {
+				if strings.HasPrefix(item.ID, "agent:") || item.ID == "skills" || item.ID == "mcp" || item.ID == "docs" {
+					assert.False(t, item.On, item.ID)
+				}
+			}
+			require.NoError(t, runSetup(context.Background(), options))
+			assert.Empty(t, recorder.skillsAgents)
+			assert.NoFileExists(t, filepath.Join(home, ".claude.json"))
+			assert.NoFileExists(t, filepath.Join(home, ".cursor", "mcp.json"))
+			assert.NoDirExists(t, filepath.Join(home, ".agents"))
+			assert.Contains(t, recorder.text(t), "approve the Blaxel skills and MCP for your coding agents")
+		})
+	}
+}
+
+// Approval defaults to yes: a plan the user sees, --yes they typed, agents
+// they named, or BL_INSTALL_SKILLS / BL_INSTALL_MCP=true select everything new.
+func TestSetupSelectsEverythingWhenTheUserCanApprove(t *testing.T) {
+	for _, test := range []struct {
+		name                     string
+		env                      map[string]string
+		interactive, yes, agents bool
+		skills, mcp              bool
+	}{
+		{"plan shown in a terminal", map[string]string{installerEnv: "1"}, true, false, false, true, true},
+		{"--yes typed by the user", map[string]string{}, false, true, false, true, true},
+		{"--agent", map[string]string{installerEnv: "1"}, false, false, true, true, true},
+		{"installer with BL_INSTALL_MCP=true", map[string]string{installerEnv: "1", mcpInstallEnv: "true"}, false, true, false, false, true},
+		{"installer with BL_INSTALL_SKILLS=true", map[string]string{installerEnv: "1", agentsetup.SkillsInstallEnv: "true"}, false, true, false, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			home := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(home, ".cursor"), 0755))
+			recorder := &setupRecorder{}
+			options := testSetupOptions(t, home, test.env, recorder)
+			options.interactive, options.yes = test.interactive, test.yes
+			if test.agents {
+				options.agents = []string{"cursor"}
+			}
+			plan, err := newSetupPlan(options)
+			require.NoError(t, err)
+			items := map[string]*ui.Item{}
+			for _, item := range setupItems(options, plan) {
+				items[item.ID] = item
+			}
+			assert.True(t, items["agent:cursor"].On)
+			assert.Equal(t, test.skills, items["skills"].On)
+			assert.Equal(t, test.mcp, items["mcp"].On)
+			assert.Equal(t, test.mcp, items["docs"].On)
+			if test.interactive {
+				return
+			}
+			require.NoError(t, runSetup(context.Background(), options))
+			assert.Equal(t, test.skills, len(recorder.skillsAgents) > 0)
+			assert.Equal(t, test.mcp, agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel") != nil)
+		})
+	}
+}
+
+// BL_INSTALL_MCP=true alone approves MCP, not skills: setup refreshes the
+// skills where they are and adds them to no other agent.
+func TestSetupMCPOptInAddsNoSkills(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".cursor"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))
+	seedInstalledSkills(t, home, "blaxel-cli")
+	recorder := &setupRecorder{}
+	options := testSetupOptions(t, home, map[string]string{installerEnv: "1", mcpInstallEnv: "true"}, recorder)
+	require.NoError(t, runSetup(context.Background(), options))
+	for _, targets := range recorder.skillsAgents {
+		assert.NotContains(t, targets, "claude-code")
+	}
+	assert.NotNil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"), "MCP was approved")
+	for _, line := range strings.Split(recorder.text(t), "\n") {
+		if strings.Contains(line, "Claude Code") {
+			assert.NotContains(t, line, "skills", "the summary claims skills Claude Code did not get")
+		}
+	}
+}
+
+// BL_INSTALL_SKILLS=true alone approves skills, not MCP: switching Cursor's
+// own outdated entry adds no MCP server to another agent.
+func TestSetupSkillsOptInAddsNoMCP(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0755))
+	seedInstalledSkills(t, home, "blaxel-cli")
+	writeTestFile(t, filepath.Join(home, ".cursor", "mcp.json"),
+		`{"mcpServers":{"blaxel":{"url":"https://api.blaxel.ai/v0/mcp"},"blaxel-docs":{"url":"`+agentsetup.DocsMCPURL+`"}}}`)
+	recorder := &setupRecorder{}
+	options := testSetupOptions(t, home, map[string]string{installerEnv: "1", agentsetup.SkillsInstallEnv: "true"}, recorder)
+	require.NoError(t, runSetup(context.Background(), options))
+	assert.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel"))
+	assert.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel-docs"))
+	command, _ := agentsetup.EntryCommand(agentsetup.MCPTargets["cursor"].Entry(options.mcp, "blaxel"))
+	assert.Equal(t, testResourceServer.Command[0], command, "Cursor's own entry is switched")
+	require.NotEmpty(t, recorder.skillsAgents)
+	assert.Contains(t, recorder.skillsAgents[0], "claude-code", "skills were approved")
 }

@@ -5,9 +5,12 @@
 #
 # Installs bl (and blaxel) to ~/.local/bin, verified against the release
 # checksums, adds it to your PATH with shell completions, then runs bl setup
-# to set up your coding agents and log you in. When it detects a coding agent
-# without a terminal outside CI, it sets up the agents, then prints any needed
-# login URL for you to confirm in the browser.
+# to log you in and add the Blaxel skills and MCP servers to your coding
+# agents once you approve its plan (everything selected, Enter to approve).
+# Without a terminal nobody can approve, so nothing is added to coding agents
+# unless BL_INSTALL_SKILLS=true / BL_INSTALL_MCP=true. When it detects a coding
+# agent without a terminal outside CI, it prints any needed login URL for you
+# to confirm in the browser.
 #
 # Environment:
 #   VERSION=v1.2.3                install that release instead of the latest
@@ -16,8 +19,10 @@
 #   BL_INSTALL_COMPLETION=false   skip shell completions
 #   BL_INSTALL_SETUP=false        skip bl setup (=true runs it without a terminal)
 #   BL_INSTALL_LOGIN=false        do not start the browser login when an agent runs it
-#   BL_INSTALL_SKILLS=false       leave your coding agents alone: bl setup is
-#                                 only suggested (bl upgrade before v0.1.119)
+#   BL_INSTALL_SKILLS=true        add the Blaxel skills to every detected agent
+#   BL_INSTALL_MCP=true           add the Blaxel MCP servers to every detected agent
+#   BL_INSTALL_SKILLS=false       skip bl setup unless BL_INSTALL_SETUP=true
+#                                 (bl upgrade before v0.1.119)
 #   NO_COLOR=1                    plain output
 set -e
 
@@ -401,7 +406,8 @@ in_home() {
 # setup_mode decides how bl setup runs: "interactive" on a terminal, "agent"
 # when a coding agent runs the installer without one (outside CI: the defaults,
 # then the browser login for the person), "yes" with the defaults when
-# BL_INSTALL_SETUP=true, or "" to only print the next step.
+# BL_INSTALL_SETUP=true, BL_INSTALL_SKILLS=true or BL_INSTALL_MCP=true, or "" to
+# only print the next step.
 setup_mode() {
   SETUP_MODE=""
   [ "${BL_INSTALL_SETUP:-}" != "false" ] || return 0
@@ -413,7 +419,7 @@ setup_mode() {
   # Releases before bl setup existed (VERSION=...) leave it to the user.
   "$BINDIR/$BINARY" setup --help >/dev/null 2>&1 || return 0
   forced=""
-  if [ "${BL_INSTALL_SETUP:-}" = "true" ] || [ "${BL_INSTALL_SKILLS:-}" = "true" ]; then
+  if [ "${BL_INSTALL_SETUP:-}" = "true" ] || [ "${BL_INSTALL_SKILLS:-}" = "true" ] || [ "${BL_INSTALL_MCP:-}" = "true" ]; then
     forced=1
   fi
   [ -n "$forced" ] || ! is_ci || return 0
@@ -451,7 +457,8 @@ run_bl() {
 }
 
 # run_setup hands the terminal to bl setup, which shows what it found and
-# installs it. Without a terminal it installs the defaults.
+# installs it once the user approves. Without a terminal, nothing is added to
+# coding agents unless BL_INSTALL_SKILLS/MCP=true.
 run_setup() {
   if [ -n "$EXISTING_INSTALL" ] && [ -n "$REFRESH_AVAILABLE" ] && ! is_ci; then
     BL_INSTALL_REFRESH=true

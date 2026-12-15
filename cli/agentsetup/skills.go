@@ -26,11 +26,41 @@ func skillsInstallCommand() string {
 	return "bl skills install"
 }
 
-// SkillsInstallDisabled reports whether skills installation should be skipped:
-// BL_INSTALL_SKILLS=false always disables it, and CI environments are skipped
-// unless BL_INSTALL_SKILLS=true (mirrors install.sh / install.ps1).
+// SkillsInstallDisabled reports whether automatic skills updates should be
+// skipped: BL_INSTALL_SKILLS=false always disables them, and CI environments
+// are skipped unless BL_INSTALL_SKILLS=true (mirrors install.sh / install.ps1).
+// Updates only ever touch skills that are already installed; see
+// AutomaticInstallOptedIn for adding them anywhere new.
 func SkillsInstallDisabled(env func(string) string) bool {
 	return AutomaticInstallDisabled(env, SkillsInstallEnv)
+}
+
+// AutomaticInstallOptedIn reports whether the user asked, with setting=true,
+// for an automatic run (the installers, bl upgrade, a Homebrew update) to add
+// Blaxel to coding agents that do not have it yet. Without it, automatic runs
+// only refresh what the user already installed: writing to an agent's
+// configuration is opt-in.
+func AutomaticInstallOptedIn(env func(string) string, setting string) bool {
+	return strings.EqualFold(strings.TrimSpace(env(setting)), "true")
+}
+
+// AgentsWithSkills returns the detected agents that already have at least one
+// installed Blaxel skill: the only ones an automatic update may write to.
+func AgentsWithSkills(home string, env func(string) string) []SkillsAgent {
+	skills := InstalledBlaxelSkills(home, env)
+	if len(skills) == 0 {
+		return nil
+	}
+	var agents []SkillsAgent
+	for _, agent := range detectedSkillsAgents(home, env) {
+		for _, skill := range skills {
+			if SkillsInstalledFor(agent, home, env, []string{skill}) {
+				agents = append(agents, agent)
+				break
+			}
+		}
+	}
+	return agents
 }
 
 func AutomaticInstallDisabled(env func(string) string, setting string) bool {

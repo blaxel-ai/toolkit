@@ -66,13 +66,13 @@ brews:
     caveats: |
       Blaxel is a tool to ship AI agents that never slack.
 
-      Finish setting up Blaxel: install the skills and MCP servers for your
-      coding agents (Claude Code, Codex, Cursor, ...) and log in:
+      Finish setting up Blaxel: log in and approve the skills and MCP servers
+      for your coding agents (Claude Code, Codex, Cursor, ...):
         bl setup
 
-      Otherwise the Blaxel skills are installed the first time you run any bl
-      command after installation or upgrade (BL_INSTALL_SKILLS=false skips them).
-      bl upgrade also refreshes the skills. Installation failures never block the CLI.
+      Nothing is added to your coding agents until you approve it. Skills and
+      MCP servers you installed are refreshed after an upgrade
+      (BL_INSTALL_SKILLS=false or BL_INSTALL_MCP=false skips that).
     homepage: "https://www.blaxel.ai"
     skip_upload: auto
     install: |

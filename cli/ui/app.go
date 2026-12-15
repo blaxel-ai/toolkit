@@ -34,6 +34,27 @@ const (
 	rowSkipped
 )
 
+// planMode is what the plan shows before anything runs.
+type planMode int
+
+const (
+	// The zero mode is the list with its checkboxes and an Install button.
+	_ planMode = iota
+	// modeReview shows the whole list, everything checked at first, under
+	// two buttons: Install, and Edit to change what is checked.
+	modeReview
+	// modeEdit is the list with its checkboxes, opened from modeReview:
+	// Enter or Esc goes back to it.
+	modeEdit
+)
+
+// The review buttons, left to right: Edit, then Install, which has the
+// focus first.
+const (
+	buttonEdit = iota
+	buttonInstall
+)
+
 type row struct {
 	id, label, group, detail string
 	state                    rowState
@@ -56,6 +77,9 @@ type model struct {
 	phase         phase
 	cursor        int // index in toggles; len(toggles) is the button
 	toggles       []*Item
+	mode          planMode
+	button        int  // the focused button on the review: install or edit
+	scrolling     bool // the body is taller than the screen and scrolls
 	rows          []*row
 	notes         []string
 	choice        *event
@@ -111,7 +135,15 @@ func newModel(s *Setup, renderer *lipgloss.Renderer, unicode bool) *model {
 		}
 	}
 	m.cursor = len(m.toggles)
+	if len(m.toggles) > 0 {
+		m.mode, m.button = modeReview, buttonInstall
+	}
 	return m
+}
+
+// edit opens the list with its checkboxes, the cursor on the first item.
+func (m *model) edit() {
+	m.mode, m.offset, m.cursor = modeEdit, 0, 0
 }
 
 func (m *model) Init() tea.Cmd {
@@ -205,6 +237,49 @@ func (m *model) handleEvent(e event) (tea.Model, tea.Cmd) {
 func (m *model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.phase {
 	case planning:
+		switch m.mode {
+		case modeReview:
+			switch key.String() {
+			case "ctrl+c", "esc", "q":
+				return m, tea.Quit
+			case "left", "h", "right", "l", "tab", "shift+tab":
+				m.button = 1 - m.button
+			// The list does not take the cursor here: the arrows scroll it
+			// only while it is taller than the screen (View clamps the
+			// offset), so no hidden offset builds up while it fits.
+			case "down", "j":
+				if m.scrolling {
+					m.offset++
+				}
+			case "up", "k":
+				m.offset = max(m.offset-1, 0)
+			case "pgdown", "ctrl+d", " ":
+				if m.scrolling {
+					m.offset += max(m.height/2, 1)
+				}
+			case "pgup", "ctrl+u":
+				m.offset = max(m.offset-max(m.height/2, 1), 0)
+			case "e":
+				m.edit()
+			case "i":
+				m.start()
+				return m, m.waitForEvent()
+			case "enter":
+				if m.button == buttonEdit {
+					m.edit()
+					return m, nil
+				}
+				m.start()
+				return m, m.waitForEvent()
+			}
+			return m, nil
+		case modeEdit:
+			switch key.String() {
+			case "esc", "enter":
+				m.mode, m.offset, m.button = modeReview, 0, buttonInstall
+				return m, nil
+			}
+		}
 		switch key.String() {
 		case "ctrl+c", "esc", "q":
 			return m, tea.Quit
@@ -338,7 +413,7 @@ func gridColumns(items []*Item, width int) (columns, cell int) {
 	for _, item := range items {
 		label = max(label, lipgloss.Width(item.Label))
 	}
-	cell = label + 6 // pointer, marker, space, gap
+	cell = label + markerWidth + 5 // pointer, marker, space, gap
 	columns = min(width/cell, 4)
 	if columns < 2 {
 		return 0, 0
@@ -356,16 +431,19 @@ func (m *model) View() string {
 		return ""
 	}
 	width := m.columnWidth()
+	m.scrolling = false
 	body, anchor, pinned := m.screen(width)
 	headers := [][]string{m.header(m.width - 2), m.header(wordmarkSmallWidth), nil}
 	for _, header := range headers {
 		view := m.compose(header, body, pinned, m.footer(m.width-2), width)
 		if lipgloss.Height(view) <= m.height {
+			m.offset = 0
 			return m.place(view)
 		}
 	}
 	// Too tall even without the wordmark: scroll the body, keeping the
 	// pinned lines and the keys in view.
+	m.scrolling = true
 	footer := m.footer(m.width - 2)
 	room := m.height - len(pinned) - 3
 	if pinned == nil {
@@ -382,13 +460,34 @@ func (m *model) View() string {
 func (m *model) screen(width int) (body []string, anchor int, pinned []string) {
 	switch m.phase {
 	case planning:
-		// On the pinned button the list stays where it is (the top at first).
 		body, anchor = m.planLines(width)
-		button := m.st.buttonIdle.Render(m.action())
-		if m.cursor == len(m.toggles) {
-			button = m.st.button.Render(m.action())
+		if m.mode == modeReview {
+			buttons := []string{"Edit", m.action()}
+			for i, label := range buttons {
+				buttons[i] = m.st.buttonIdle.Render(label)
+				if i == m.button {
+					buttons[i] = m.st.button.Render(label)
+				}
+			}
+			row := strings.Join(buttons, "   ")
+			if lipgloss.Width(row) <= m.width-2 {
+				return body, -1, []string{center(row, width)}
+			}
+			// Too narrow for both side by side: stack them, Install last, so
+			// neither is cut off.
+			return body, -1, []string{center(buttons[buttonEdit], width), center(buttons[buttonInstall], width)}
 		}
-		return body, anchor, []string{center(button, width)}
+		// On the pinned button the list stays where it is (the top at first).
+		action := m.action()
+		if m.mode == modeEdit {
+			action = "Done"
+		}
+		button := m.st.buttonIdle.Render(action)
+		if m.cursor == len(m.toggles) {
+			button = m.st.button.Render(action)
+		}
+		pinned = []string{center(button, width)}
+		return body, anchor, pinned
 	case running:
 		body, anchor = m.runningLines(width)
 		return body, anchor, []string{m.progressBar(width)}
@@ -495,13 +594,17 @@ func (m *model) planLines(width int) (lines []string, cursorLine int) {
 	if m.cursor < len(m.toggles) {
 		current = m.toggles[m.cursor]
 	}
+	if m.mode == modeReview {
+		current = nil
+	}
 	titles, groups := groupItems(m.setup.Items)
+	heading := m.heading
 	for i, title := range titles {
 		group := groups[title]
 		if i > 0 {
 			lines = append(lines, "")
 		}
-		lines = append(lines, m.heading(title))
+		lines = append(lines, heading(title))
 		if columns, cell := gridColumns(group, width); columns > 0 {
 			for start := 0; start < len(group); start += columns {
 				var cells []string
@@ -549,21 +652,23 @@ func (m *model) itemLine(item *Item, focused bool, width int) string {
 		pointer = m.st.accent.Render(m.glyph.pointer) + " "
 	}
 	marker, label := m.marker(item, focused)
-	return pointer + marker + " " + padRight(label, labelWidth) + " " + m.st.muted.Render(truncate(item.Detail, width-labelWidth-5))
+	return pointer + marker + " " + padRight(label, labelWidth) + " " + m.st.muted.Render(truncate(item.Detail, width-labelWidth-markerWidth-4))
 }
 
+// marker is an item's switch, yes or no, or a check for what is already
+// done. All three have the same width, so labels line up.
 func (m *model) marker(item *Item, focused bool) (marker, label string) {
 	switch {
 	case item.Done != "":
-		return m.st.ok.Render(m.glyph.ok), m.st.muted.Render(item.Label)
+		return m.st.ok.Render(padRight(" "+m.glyph.ok, markerWidth)), m.st.muted.Render(item.Label)
 	case focused:
 		marker = m.st.muted.Render(m.glyph.off)
 		if item.On {
-			marker = m.st.accent.Render(m.glyph.on)
+			marker = m.st.ok.Render(m.glyph.on)
 		}
 		return marker, m.st.title.Render(item.Label)
 	case item.On:
-		return m.st.accent.Render(m.glyph.on), item.Label
+		return m.st.ok.Render(m.glyph.on), item.Label
 	}
 	return m.st.muted.Render(m.glyph.off), m.st.muted.Render(item.Label)
 }
@@ -622,7 +727,10 @@ func joinNames(names []string) string {
 // already installed, or finish when nothing is selected.
 func (m *model) action() string {
 	action := "Done"
-	for _, item := range m.toggles {
+	for _, item := range m.setup.Items {
+		if item.Done != "" {
+			continue
+		}
 		switch {
 		case item.On && !item.Update:
 			return "Install"
@@ -792,7 +900,22 @@ func (m *model) footer(width int) string {
 	var keys []string
 	switch m.phase {
 	case planning:
-		keys = []string{key("enter", strings.ToLower(m.action())), key("space", "toggle"), key("↑↓", "move"), key("esc", "quit")}
+		switch m.mode {
+		case modeReview:
+			action := strings.ToLower(m.action())
+			if m.button == buttonEdit {
+				action = "edit"
+			}
+			keys = []string{key("enter", action), key("←→", "choose")}
+			if m.scrolling {
+				keys = append(keys, key("↑↓", "scroll"))
+			}
+			keys = append(keys, key("esc", "quit"))
+		case modeEdit:
+			keys = []string{key("space", "check"), key("↑↓", "move"), key("enter", "done")}
+		default:
+			keys = []string{key("enter", strings.ToLower(m.action())), key("space", "check"), key("↑↓", "move"), key("esc", "quit")}
+		}
 	case running:
 		switch {
 		case m.choice != nil:

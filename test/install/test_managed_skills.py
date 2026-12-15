@@ -69,7 +69,8 @@ def run_one_liner(install):
         if found:
             (install.tools / tool).symlink_to(found)
     env = {**install.env, "FAKE_RELEASE": str(release), "SHELL": "/bin/zsh", "BL_INSTALL_SETUP": "true",
-           "BL_INSTALL_MCP": "false", "BL_INSTALL_LOGIN": "false", "BL_INSTALL_TRACKING": "false"}
+           # Without a terminal, the installer adds skills only on this opt-in.
+           "BL_INSTALL_SKILLS": "true", "BL_INSTALL_MCP": "false", "BL_INSTALL_LOGIN": "false", "BL_INSTALL_TRACKING": "false"}
     script = Path(__file__).resolve().parents[2] / "install.sh"
     return subprocess.run(["/bin/sh", str(script)], cwd=install.cwd, env=env, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=120)

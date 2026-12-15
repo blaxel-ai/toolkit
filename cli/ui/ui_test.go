@@ -117,14 +117,16 @@ func TestPlainOutputAsksOnTheTerminal(t *testing.T) {
 	}
 	var out strings.Builder
 	var picked string
-	setup(&picked).runPlain(context.Background(), &out, bufio.NewReader(strings.NewReader("x\n2\n")))
+	_, err := setup(&picked).runPlain(context.Background(), &out, bufio.NewReader(strings.NewReader("x\n2\n")))
+	require.NoError(t, err)
 	assert.Equal(t, "other", picked, "a wrong answer is asked again")
 	assert.Contains(t, out.String(), "2  other")
 
 	// Without a terminal, there is no one to ask.
 	out.Reset()
 	picked = ""
-	setup(&picked).runPlain(context.Background(), &out, nil)
+	_, err = setup(&picked).runPlain(context.Background(), &out, nil)
+	require.NoError(t, err)
 	assert.Empty(t, picked)
 	assert.Contains(t, out.String(), "no choice is possible without a terminal")
 }
@@ -403,20 +405,31 @@ func assertFits(t *testing.T, view string, width, height int, context string) {
 func TestPlanWithManyAgentsFitsAndScrolls(t *testing.T) {
 	for _, size := range [][2]int{{80, 24}, {110, 42}} {
 		for _, n := range []int{22, 60} {
-			m := manyAgents(t, n, 10)
-			m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
-			label := fmt.Sprintf("%d agents at %dx%d", n, size[0], size[1])
-			view := m.View()
-			assertFits(t, view, size[0], size[1], label)
-			assert.Contains(t, plain(view), "Install", "%s: the button stays on screen", label)
-			assert.Contains(t, plain(view), "enter install", label)
-			// Walk the cursor through every item: it must always be on screen.
-			for step := 0; step < len(m.toggles)+2; step++ {
-				m.Update(tea.KeyMsg{Type: tea.KeyLeft})
-				view = m.View()
+			for _, step := range []bool{false, true} {
+				m := manyAgents(t, n, 10)
+				if step {
+					// Edit, opened from the review, shows the same list.
+					m.edit()
+				}
+				m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+				label := fmt.Sprintf("%d agents at %dx%d, edit %v", n, size[0], size[1], step)
+				view := m.View()
 				assertFits(t, view, size[0], size[1], label)
-				if m.cursor < len(m.toggles) {
-					assert.Contains(t, plain(view), "› ● "+m.toggles[m.cursor].Label, "%s: the cursor is visible on %s", label, m.toggles[m.cursor].Label)
+				if !step {
+					assert.Contains(t, plain(view), "Install", "%s: the button stays on screen", label)
+					assert.Contains(t, plain(view), "enter install", label)
+				} else {
+					assert.Contains(t, plain(view), "Done", "%s: the button stays on screen", label)
+					assert.Contains(t, plain(view), "enter done", label)
+				}
+				// Walk the cursor through every item: it must always be on screen.
+				for step := 0; step < len(m.toggles)+2; step++ {
+					m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+					view = m.View()
+					assertFits(t, view, size[0], size[1], label)
+					if m.cursor < len(m.toggles) {
+						assert.Contains(t, plain(view), "› [✓] "+m.toggles[m.cursor].Label, "%s: the cursor is visible on %s", label, m.toggles[m.cursor].Label)
+					}
 				}
 			}
 		}
@@ -427,7 +440,7 @@ func TestPlanGridMovesByRows(t *testing.T) {
 	m := manyAgents(t, 22, 0)
 	m.Update(tea.WindowSizeMsg{Width: 110, Height: 42})
 	_, columns, _ := m.gridOf(m.toggles[0])
-	require.Equal(t, 4, columns, "a wide terminal shows four columns")
+	require.Equal(t, 3, columns, "a wide terminal shows three columns")
 	m.cursor = 0
 	m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	assert.Equal(t, columns, m.cursor, "down moves one row")
@@ -534,4 +547,172 @@ func TestPlanOpensAtTheTop(t *testing.T) {
 	assert.Contains(t, view, "CODING AGENTS", "the plan opens at its first group")
 	assert.Regexp(t, `↓ \d+ more`, view, "with a marker for what is below")
 	assert.NotRegexp(t, `↑ \d+ more`, view, "and nothing above")
+}
+
+// In plain output on a terminal, setup lists the selected Consent items and
+// asks its question, yes by default. No turns them off; the rest still runs.
+func TestPlainOutputAsksTheQuestionYesByDefault(t *testing.T) {
+	for _, test := range []struct {
+		answer string
+		agents bool
+	}{
+		{"\n", true},
+		{"y\n", true},
+		{" YES \n", true},
+		{"n\n", false},
+		{"no\n", false},
+		{"later\n", false},
+		{"", false}, // stdin closed: nobody answered
+	} {
+		t.Run(fmt.Sprintf("%q", test.answer), func(t *testing.T) {
+			var chosen map[string]bool
+			setup := &Setup{
+				Question: "Add Blaxel to your coding agents?",
+				Items: []*Item{
+					{ID: "agent:cursor", Label: "Cursor", Detail: "skills · MCP", On: true, Consent: true},
+					{ID: "agent:codex", Label: "Codex", Detail: "skills · MCP", Consent: true},
+					{ID: "login", Label: "Log in", On: true},
+					{ID: "account", Label: "Logged in", Done: "main"},
+				},
+				Tasks: func(c map[string]bool) []Task {
+					chosen = c
+					return nil
+				},
+				Summary: func(map[string]Result) Summary { return Summary{Title: "done"} },
+			}
+			var out strings.Builder
+			_, err := setup.runPlain(context.Background(), &out, bufio.NewReader(strings.NewReader(test.answer)))
+			require.NoError(t, err)
+			assert.Equal(t, test.agents, chosen["agent:cursor"])
+			assert.True(t, chosen["login"], "the answer only covers the coding agents")
+			assert.Contains(t, out.String(), "Cursor")
+			assert.NotContains(t, out.String(), "Codex", "only what is selected is listed")
+			assert.Contains(t, out.String(), "Add Blaxel to your coding agents? [Y/n]")
+		})
+	}
+
+	// No Consent item selected: no question.
+	var out strings.Builder
+	setup := &Setup{Question: "Add Blaxel to your coding agents?", Items: []*Item{{ID: "agent:codex", Label: "Codex", Consent: true}},
+		Tasks:   func(map[string]bool) []Task { return nil },
+		Summary: func(map[string]Result) Summary { return Summary{Title: "done"} }}
+	_, err := setup.runPlain(context.Background(), &out, bufio.NewReader(strings.NewReader("")))
+	require.NoError(t, err)
+	assert.NotContains(t, out.String(), "[Y/n]")
+}
+
+// The full-screen plan asks the same question: y or Enter installs, n skips
+// the coding agents and goes on.
+// Setup opens on the whole list, everything checked, under Install and
+// Edit: Install takes it as it is, Edit opens the checkboxes.
+func reviewModel(t *testing.T) *model {
+	t.Helper()
+	m := testModel(t, termenv.Ascii)
+	m.mode, m.button = modeReview, buttonInstall
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	return m
+}
+
+func TestReviewInstallsEverythingShown(t *testing.T) {
+	m := reviewModel(t)
+	view := plain(m.View())
+	for _, text := range []string{"CODING AGENTS", "[✓] Claude Code", "[✓] Agent skills", "Install", "Edit", "enter install", "←→ choose"} {
+		assert.Contains(t, view, text)
+	}
+	assert.NotContains(t, view, "›", "the review has no cursor in the list")
+	assert.Regexp(t, "Edit +Install", view, "Edit on the left, Install on the right")
+	assert.NotContains(t, view, "↑↓ scroll", "nothing to scroll")
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	assert.Equal(t, running, m.phase)
+	for _, item := range m.setup.Items {
+		if item.Done == "" {
+			assert.True(t, item.On, item.ID)
+		}
+	}
+}
+
+func TestEditChangesTheReview(t *testing.T) {
+	m := reviewModel(t)
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	assert.Contains(t, plain(m.View()), "enter edit")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.Equal(t, modeEdit, m.mode)
+	view := plain(m.View())
+	assert.Contains(t, view, "› [✓] Claude Code")
+	assert.Contains(t, view, "Agent skills", "edit shows every group on one screen")
+	assert.Contains(t, view, "Done")
+	assert.Contains(t, view, "space check")
+
+	claude := m.toggles[0]
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	assert.False(t, claude.On)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Equal(t, modeReview, m.mode, "enter goes back to the review")
+	assert.Equal(t, planning, m.phase)
+	view = plain(m.View())
+	assert.Contains(t, view, "[ ] Claude Code", "the review shows the change")
+	assert.Equal(t, buttonInstall, m.button, "back on the review, Install is focused")
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Equal(t, running, m.phase)
+	assert.False(t, claude.On, "an unchecked agent stays out")
+}
+
+func TestEscInEditGoesBackAndEscInReviewQuits(t *testing.T) {
+	m := reviewModel(t)
+	m.Update(tea.KeyMsg{Runes: []rune("e"), Type: tea.KeyRunes})
+	require.Equal(t, modeEdit, m.mode)
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	assert.Equal(t, modeReview, m.mode)
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	require.NotNil(t, cmd)
+	assert.Equal(t, planning, m.phase, "quitting installs nothing")
+}
+
+// When the list is taller than the screen, the arrows scroll it, so nothing
+// Install approves stays out of sight.
+func TestReviewListScrolls(t *testing.T) {
+	m := manyAgents(t, 60, 0)
+	m.mode, m.button = modeReview, buttonInstall
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	view := plain(m.View())
+	require.Contains(t, view, "more", "the screen says there is more below")
+	require.Contains(t, view, "↑↓ scroll")
+	require.NotContains(t, view, "Agent 60")
+	for range 100 {
+		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		view = plain(m.View())
+	}
+	assert.Contains(t, view, "Agent 60", "down reaches the end of the list")
+	assertFits(t, m.View(), 80, 24, "scrolled review")
+	for range 100 {
+		m.Update(tea.KeyMsg{Type: tea.KeyUp})
+		view = plain(m.View())
+	}
+	assert.Contains(t, view, "Agent 01")
+}
+
+// A list that fits does not scroll, so the arrows leave no hidden offset
+// behind for a later, smaller screen.
+func TestReviewThatFitsKeepsNoOffset(t *testing.T) {
+	m := reviewModel(t)
+	m.View()
+	for range 5 {
+		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+		m.View()
+	}
+	assert.Equal(t, 0, m.offset)
+}
+
+// On a terminal too narrow for both buttons side by side, they stack, and
+// Install stays on screen.
+func TestReviewButtonsStackWhenNarrow(t *testing.T) {
+	m := reviewModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 14, Height: 20})
+	view := plain(m.View())
+	assert.Contains(t, view, "Install")
+	assert.Contains(t, view, "Edit")
+	assertFits(t, m.View(), 14, 20, "narrow review")
 }

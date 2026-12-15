@@ -131,7 +131,10 @@ def main():
                 data["lastAttempt"] = "2000-01-01T00:00:00Z"
                 state_path.write_text(json.dumps(data))
 
-            # Explicit initialization uses the same verified bundle installer.
+            # bl skills update refreshes only skills an earlier install recorded.
+            lock = home / ".agents/.skill-lock.json"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(json.dumps({"version": 3, "skills": {name: {"source": "blaxel-ai/agent-skills"} for name in ("blaxel-cli", "blaxel-sdk")}}))
             cli("skills", "update")
             assert state()["installedRevisions"]["blaxel-cli"] == server.manifest["revision"]
             cli("skills", "autoupdate", "off")

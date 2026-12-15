@@ -74,7 +74,7 @@ grep -q 'Blaxel setup' /tmp/run.log && [ ! -e /home/dev/.agents/skills ] && ! gr
   && pass "the user's choices reach bl setup under sudo" || bad "choices lost: $(cat /tmp/run.log /home/dev/.claude.json /home/dev/.blaxel/config.yaml 2>&1)"
 
 reset_home; su dev -c 'mkdir /home/dev/.claude'
-run BL_INSTALL_SETUP=true BL_INSTALL_SKILLS=false BL_INSTALL_TRACKING=false
+run BL_INSTALL_SETUP=true BL_INSTALL_SKILLS=false BL_INSTALL_MCP=true BL_INSTALL_TRACKING=false
 grep -q '"blaxel"' /home/dev/.claude.json && [ "$(stat -c %U /home/dev/.claude.json)" = dev ] \
   && pass "bl setup runs as dev and adds the MCP servers" || bad "setup as dev: $(cat /tmp/run.log)"
 exit $status

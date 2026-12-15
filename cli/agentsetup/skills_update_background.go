@@ -32,6 +32,11 @@ func StartSkillsUpdateWorker(version string) {
 	if err != nil {
 		return
 	}
+	// Nothing to update: no worker, no network, no state written. Skills are
+	// installed only when the user asks (bl setup, bl skills install).
+	if len(InstalledBlaxelSkills(updater.home, updater.env)) == 0 {
+		return
+	}
 	state, err := ReadSkillsUpdateState(updater.home)
 	if err != nil || SkillsUpdateDisabled(state, updater.env) != "" || !state.LastAttempt.IsZero() && time.Since(state.LastAttempt) < SkillsUpdateInterval {
 		return

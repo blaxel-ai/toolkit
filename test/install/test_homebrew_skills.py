@@ -99,6 +99,9 @@ class Installation:
             "CODEX_HOME": str(self.home / ".codex"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
             "BL_SKILLS_ARCHIVE_URL": server.url(self.name),
+            # A Homebrew update adds nothing to coding agents unless the user
+            # opted in; most scenarios here exercise the opted-in refresh.
+            "BL_INSTALL_SKILLS": "true",
             "PATH": str(self.tools),
             "TMPDIR": str(root),
             "LANG": "en_US.UTF-8",
@@ -158,6 +161,19 @@ def fake_tests(root, binary, server):
     def installation(name):
         return Installation(root / name, binary, server)
 
+    install = installation("no-consent")
+    del install.env["BL_INSTALL_SKILLS"]
+    (install.home / ".claude").mkdir()
+    (install.home / ".cursor").mkdir()
+    first = install.run()
+    install.assert_installs(0)
+    assert not (install.home / ".agents").exists()
+    assert not (install.home / ".claude/skills").exists()
+    assert not (install.home / ".cursor/mcp.json").exists()
+    assert not (install.home / ".claude.json").exists()
+    assert "Blaxel setup refresh" not in first.stderr, first.stderr
+    print("PASS a Homebrew install adds nothing to coding agents without consent", flush=True)
+
     install = installation("no-tools")
     install.seed_project()
     install.run()
@@ -204,12 +220,16 @@ def fake_tests(root, binary, server):
     install.run()
     (install.home / ".cursor").mkdir()
     install.use_keg("1.0.1")
-    result = install.run()
+    install.run()
+    assert not (install.home / ".cursor/mcp.json").exists()
+    print("PASS a Homebrew upgrade adds no MCP to a newly detected agent without consent", flush=True)
+    install.use_keg("1.0.2")
+    result = install.run(extra_env={"BL_INSTALL_MCP": "true"})
     servers = json.loads((install.home / ".cursor/mcp.json").read_text())["mcpServers"]
     assert servers["blaxel"] == {"command": str(install.prefix / "bin/bl"), "args": ["mcp"]}, servers
     assert "blaxel-docs" in servers
     assert "MCP 2 added" in result.stderr, result.stderr
-    print("PASS a Homebrew upgrade adds MCP to a newly detected agent", flush=True)
+    print("PASS a Homebrew upgrade adds MCP to a newly detected agent with BL_INSTALL_MCP=true", flush=True)
 
     for index, args in enumerate((("mcp",), ("--workspace", "test", "mcp"))):
         install = installation(f"mcp-{index}")
@@ -358,13 +378,13 @@ def fake_tests(root, binary, server):
         assert "Blaxel setup refresh:" in result.stderr
         assert "login" not in result.stderr and "error reports" not in result.stderr
     install.assert_installs(2)
-    assert (install.home / ".cursor/mcp.json").is_file()
+    assert not (install.home / ".cursor/mcp.json").exists(), "MCP needs its own consent"
     assert {entry.name for entry in (install.home / ".blaxel").iterdir()} <= {"skills"}, "only update bookkeeping, no authentication or tracking settings"
     print("PASS installer hook refreshes every invocation with one line and no authentication", flush=True)
 
     for name, skipped, enabled in (
         ("optout", {"BL_INSTALL_SKILLS": "false", "BL_INSTALL_MCP": "false"}, {}),
-        ("ci", {"CI": "true"}, {"CI": "true", "BL_INSTALL_SKILLS": "true"}),
+        ("ci", {"CI": "true", "BL_INSTALL_SKILLS": ""}, {"CI": "true", "BL_INSTALL_SKILLS": "true"}),
     ):
         install = installation(name)
         install.run(extra_env=skipped)

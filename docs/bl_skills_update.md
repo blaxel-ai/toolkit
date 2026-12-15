@@ -9,9 +9,10 @@ Refresh skills from the compatible verified release bundle
 ### Synopsis
 
 Check the trusted Blaxel skills manifest and install its compatible checksum-verified bundle.
-Modified folders, manager links and plugin copies are preserved. This command
+Only skills and coding agents that already have them are updated. Modified
+folders, manager links and plugin copies are preserved. This command
 ignores automatic update opt-outs. Restart your coding agent to load changes.
-Until the first bundle is published, use bl skills install for initial installation.
+To install skills that are not installed yet, use bl skills install.
 
 ```
 bl skills update [flags]

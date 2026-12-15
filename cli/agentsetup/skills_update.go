@@ -243,8 +243,9 @@ func (updater SkillsUpdater) apply(ctx context.Context, state *SkillsUpdateState
 		state.Skip = "revision already checked; restart your coding agent to load changed skills"
 		return nil
 	}
-	if !manual && len(InstalledBlaxelSkills(updater.home, updater.env)) == 0 {
-		state.Skip = "no CLI-managed skills installed; use bl skills install or bl skills update"
+	installed := installedSkillsSet(updater.home, updater.env)
+	if len(installed) == 0 {
+		state.Skip = "no CLI-managed skills installed; use bl skills install"
 		return nil
 	}
 	archive, err := downloadSkillsArchiveWithClient(ctx, manifest.BundleURL, updater.client)
@@ -256,7 +257,10 @@ func (updater SkillsUpdater) apply(ctx context.Context, state *SkillsUpdateState
 	if !strings.EqualFold(hex.EncodeToString(hash[:]), manifest.SHA256) {
 		return errors.New("skills bundle checksum mismatch; installed skills were left unchanged")
 	}
-	result, err := installSkillsArchiveUnlocked(archive, updater.home, updater.env, detectedSkillsAgents(updater.home, updater.env), updater.now(), true)
+	// Only the skills and agents that already have them: a skill the user
+	// removed, or an agent installed since, is set up by bl setup or
+	// bl skills install, never by an update.
+	result, err := installSkillsSubsetUnlocked(archive, updater.home, updater.env, AgentsWithSkills(updater.home, updater.env), updater.now(), true, installed)
 	if err != nil {
 		return err
 	}

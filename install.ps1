@@ -6,10 +6,12 @@
     Downloads the latest (or the given) release of the Blaxel CLI, verifies it
     against the release checksums, installs it to $env:LOCALAPPDATA\blaxel and
     adds that folder to your PATH. It then runs bl setup, which shows the coding
-    agents it found and sets up Blaxel for them, then logs you in. When it detects
-    a coding agent without a terminal outside CI, it sets up the agents without
-    screens, then starts any needed browser login and prints its URL to confirm.
-    BL_INSTALL_LOGIN=false skips that login.
+    agents it found, all selected, and sets up Blaxel for them once you approve,
+    then logs you in. Without a terminal nobody can approve, so nothing is added
+    to coding agents unless BL_INSTALL_SKILLS=true / BL_INSTALL_MCP=true. When it
+    detects a coding agent without a terminal outside CI, it starts any needed
+    browser login and prints its URL to confirm. BL_INSTALL_LOGIN=false skips
+    that login.
 
 .PARAMETER Version
     The release tag to install (e.g. "v0.1.21"). Defaults to the latest release.
@@ -103,8 +105,8 @@ param(
             return $false
         }
 
-        # bl setup runs by default outside CI. BL_INSTALL_SETUP=true (or the previous
-        # BL_INSTALL_SKILLS=true) forces it, BL_INSTALL_SETUP=false or -SkipSetup disables it.
+        # bl setup runs by default outside CI. BL_INSTALL_SETUP=true (or the opt-ins
+        # BL_INSTALL_SKILLS=true and BL_INSTALL_MCP=true) forces it, BL_INSTALL_SETUP=false or -SkipSetup disables it.
         function Test-SetupEnabled {
             param([switch]$SkipSetup, [switch]$SkipSkills)
 
@@ -116,6 +118,7 @@ param(
             # Skipping the skills leaves the agents alone, so setup is only suggested.
             if ($SkipSkills -or (([string]$env:BL_INSTALL_SKILLS).Trim() -eq "false")) { return $false }
             if (([string]$env:BL_INSTALL_SKILLS).Trim() -eq "true") { return $true }
+            if (([string]$env:BL_INSTALL_MCP).Trim() -eq "true") { return $true }
 
             return -not (Test-CiEnvironment)
         }
@@ -287,7 +290,7 @@ public static extern System.IntPtr SendMessageTimeout(
         catch { }
 
         $Interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
-        $Forced = (([string]$env:BL_INSTALL_SETUP).Trim() -eq "true") -or (([string]$env:BL_INSTALL_SKILLS).Trim() -eq "true")
+        $Forced = (([string]$env:BL_INSTALL_SETUP).Trim() -eq "true") -or (([string]$env:BL_INSTALL_SKILLS).Trim() -eq "true") -or (([string]$env:BL_INSTALL_MCP).Trim() -eq "true")
         # A coding agent without a terminal, outside CI: the defaults, then the
         # browser login for the person.
         $AgentRun = (-not $Interactive) -and (Test-AgentRun) -and (-not (Test-CiEnvironment))

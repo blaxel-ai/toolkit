@@ -10,14 +10,17 @@ Manage Blaxel skills for coding agents
 
 Manage the Blaxel agent skills installed for your coding agents.
 
-Once skills are installed, ordinary bl commands and bl mcp check for a newer
-verified skills bundle at most every six hours. Turn this off with
-bl skills autoupdate off, or with BL_INSTALL_SKILLS=false; CI is skipped.
+Skills are installed only when you ask: with bl setup or bl skills install.
+Once they are, ordinary bl commands and bl mcp check for a newer verified
+skills bundle at most every six hours, and update them only where they are
+already installed. Turn this off with bl skills autoupdate off, or with
+BL_INSTALL_SKILLS=false; CI is skipped.
 
-To uninstall, run bl skills autoupdate off so automatic updates and CLI
-upgrades stop reinstalling them, then delete the blaxel-* folders in
-~/.agents/skills and the matching links in each coding agent's skills folder
-(for example ~/.claude/skills). The update state stays in ~/.blaxel/skills.
+To uninstall, delete the blaxel-* folders in ~/.agents/skills and the matching
+links in each coding agent's skills folder (for example ~/.claude/skills), then
+remove the blaxel-* entries from ~/.agents/.skill-lock.json. Updates and CLI
+upgrades do not bring back skills that are not installed. The update state
+stays in ~/.blaxel/skills.
 
 ### Options
 

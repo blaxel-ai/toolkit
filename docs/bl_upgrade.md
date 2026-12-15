@@ -19,10 +19,13 @@ Supported installation methods:
   - Direct binary download
 
 After upgrading, the newly installed CLI refreshes the Blaxel agent skills and
-MCP servers for detected coding agents without setup screens or login. Existing
-custom MCP entries, plugin-managed servers, and externally managed skills are
-kept. Set BL_INSTALL_SKILLS=false or BL_INSTALL_MCP=false to skip either part.
-Automatic refresh is skipped in CI unless the corresponding setting is true.
+MCP servers that you already installed, without setup screens or login. It
+never adds them to a coding agent that does not have them: run bl setup for
+that, or set BL_INSTALL_SKILLS=true or BL_INSTALL_MCP=true to opt in to adding
+them to every detected agent. Existing custom MCP entries, plugin-managed
+servers, and externally managed skills are kept. Set BL_INSTALL_SKILLS=false or
+BL_INSTALL_MCP=false to skip either refresh. Automatic refresh is skipped in CI
+unless the corresponding setting is true.
 If the requested release does not support headless refresh, setup is left alone.
 
 Examples:

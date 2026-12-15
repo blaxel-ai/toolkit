@@ -21,7 +21,7 @@ foreach ($name in @("Test-CiEnvironment", "Test-AgentRun", "Test-SetupEnabled"))
 
 $ciMarkers = @("CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "TRAVIS", "JENKINS_URL", "BUILDKITE")
 $agentMarkers = @("CLAUDECODE", "CURSOR_AGENT", "GEMINI_CLI", "CODEX_THREAD_ID", "CODEX_SANDBOX", "OPENCODE", "GOOSE_TERMINAL", "AGENT", "AI_AGENT")
-$keys = $ciMarkers + $agentMarkers + @("BL_INSTALL_SETUP", "BL_INSTALL_SKILLS")
+$keys = $ciMarkers + $agentMarkers + @("BL_INSTALL_SETUP", "BL_INSTALL_SKILLS", "BL_INSTALL_MCP")
 $saved = @{}
 foreach ($key in $keys) {
     $saved[$key] = [Environment]::GetEnvironmentVariable($key, "Process")
@@ -74,6 +74,10 @@ try {
         Assert-Policy -Expected $false -Label "BL_INSTALL_SETUP=false wins over BL_INSTALL_SKILLS=true in $marker"
         [Environment]::SetEnvironmentVariable("BL_INSTALL_SETUP", $null, "Process")
         [Environment]::SetEnvironmentVariable("BL_INSTALL_SKILLS", $null, "Process")
+        $env:BL_INSTALL_MCP = "true"
+        Assert-Policy -Expected $true -Label "BL_INSTALL_MCP=true forces setup in $marker"
+        Assert-Policy -Expected $false -Label "SkipSetup overrides BL_INSTALL_MCP=true in $marker" -SkipSetup
+        [Environment]::SetEnvironmentVariable("BL_INSTALL_MCP", $null, "Process")
         [Environment]::SetEnvironmentVariable($marker, $null, "Process")
     }
 }
