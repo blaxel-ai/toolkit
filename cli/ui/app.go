@@ -38,8 +38,8 @@ const (
 type planMode int
 
 const (
-	// modePlan shows every group at once, when there is nothing to choose.
-	modePlan planMode = iota
+	// The zero mode shows every group at once, when there is nothing to choose.
+	_ planMode = iota
 	// modeChoose offers Quick install (everything selected) or Custom install.
 	modeChoose
 	// modeStep is one step of Custom install: one group and its checkboxes.
