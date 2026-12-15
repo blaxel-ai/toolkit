@@ -469,7 +469,13 @@ func (m *model) screen(width int) (body []string, anchor int, pinned []string) {
 					buttons[i] = m.st.button.Render(label)
 				}
 			}
-			return body, -1, []string{center(strings.Join(buttons, "   "), width)}
+			row := strings.Join(buttons, "   ")
+			if lipgloss.Width(row) <= m.width-2 {
+				return body, -1, []string{center(row, width)}
+			}
+			// Too narrow for both side by side: stack them, Install last, so
+			// neither is cut off.
+			return body, -1, []string{center(buttons[buttonEdit], width), center(buttons[buttonInstall], width)}
 		}
 		// On the pinned button the list stays where it is (the top at first).
 		action := m.action()

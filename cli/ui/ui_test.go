@@ -705,3 +705,14 @@ func TestReviewThatFitsKeepsNoOffset(t *testing.T) {
 	}
 	assert.Equal(t, 0, m.offset)
 }
+
+// On a terminal too narrow for both buttons side by side, they stack, and
+// Install stays on screen.
+func TestReviewButtonsStackWhenNarrow(t *testing.T) {
+	m := reviewModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 14, Height: 20})
+	view := plain(m.View())
+	assert.Contains(t, view, "Install")
+	assert.Contains(t, view, "Edit")
+	assertFits(t, m.View(), 14, 20, "narrow review")
+}
