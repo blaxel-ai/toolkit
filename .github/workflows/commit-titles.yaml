@@ -27,16 +27,20 @@ jobs:
           COMMITS: ${{ github.event.pull_request.commits }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          # release-please lowercases the type, so "Fix:" counts as "fix:".
           pattern='^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert)(\([a-zA-Z0-9_./-]+\))?!?: .+'
+          # Titles come from the PR author: drop CR and LF before they reach the log,
+          # so a title cannot start a line of its own (and a workflow command).
+          pr_title=$(printf '%s' "$PR_TITLE" | tr -d '\r\n')
           bad=0
-          if ! grep -Eq "$pattern" <<< "$PR_TITLE"; then
-            echo "::error::PR title is not a conventional commit: $PR_TITLE"
+          if ! grep -Eiq "$pattern" <<< "$pr_title"; then
+            echo "::error::PR title is not a conventional commit: $pr_title"
             bad=1
           fi
           if [ "$COMMITS" = 1 ]; then
             # GitHub fills the squash title from a lone commit, not from the PR title.
-            commit_title=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA" --jq '.commit.message' | head -n1)
-            if ! grep -Eq "$pattern" <<< "$commit_title"; then
+            commit_title=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA" --jq '.commit.message' | head -n1 | tr -d '\r')
+            if ! grep -Eiq "$pattern" <<< "$commit_title"; then
               echo "::error::The only commit's title is not a conventional commit, and it becomes the squash title: $commit_title"
               bad=1
             fi
