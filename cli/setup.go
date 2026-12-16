@@ -932,7 +932,9 @@ var (
 func runSetupRefresh(ctx context.Context, options setupOptions) {
 	agents := agentsetup.DetectedSetupAgents(options.home, options.env)
 	skills, mcp := automaticSetupOffers(options.env)
-	if state, err := agentsetup.ReadSkillsUpdateState(options.home); err != nil || agentsetup.SkillsUpdateDisabled(state, options.env) != "" {
+	// A saved autoupdate off stops automatic updates, not an install the user
+	// has just approved; BL_INSTALL_SKILLS=false and CI still stop both.
+	if state, err := agentsetup.ReadSkillsUpdateState(options.home); err != nil || !options.adding && agentsetup.SkillsUpdateDisabled(state, options.env) != "" {
 		skills = false
 	}
 	skills = skills && !options.skipSkills

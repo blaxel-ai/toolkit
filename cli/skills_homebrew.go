@@ -12,6 +12,7 @@ import (
 
 	"github.com/blaxel-ai/toolkit/cli/agentsetup"
 	"github.com/blaxel-ai/toolkit/cli/core"
+	"golang.org/x/term"
 )
 
 func refreshHomebrewSetup() {
@@ -33,7 +34,7 @@ func refreshHomebrewSetup() {
 // asked where nobody can answer: without a terminal, in CI, or when a coding
 // agent runs bl. Without an answer nothing is added.
 func offerHomebrewSetup(executable string) {
-	if !homebrewOfferAllowed(os.Args[1:], os.Getenv, core.IsTerminalInteractive()) {
+	if !homebrewOfferAllowed(os.Args[1:], os.Getenv, homebrewOfferTerminal(term.IsTerminal)) {
 		return
 	}
 	home, err := os.UserHomeDir()
@@ -48,6 +49,19 @@ func offerHomebrewSetup(executable string) {
 	options.resourceServer, options.documentsServer = agentsetup.ResourceMCPServer(bl), agentsetup.DocsMCPServer()
 	options.installSkills = agentsetup.InstallSkillsForSafely
 	askHomebrewSetup(executable, options, os.Stdin, func() bool { return setupLoginState("") != "" })
+}
+
+// homebrewOfferTerminal reports whether someone can see and answer the
+// question: stdin and stdout are terminals, and so is stderr, where the
+// question goes. With stderr redirected (bl get agents 2>log), the command
+// would wait for an answer to a question nobody sees.
+func homebrewOfferTerminal(isTerminal func(fd int) bool) bool {
+	for _, stream := range []*os.File{os.Stdin, os.Stdout, os.Stderr} {
+		if !isTerminal(int(stream.Fd())) {
+			return false
+		}
+	}
+	return true
 }
 
 // homebrewOfferAllowed holds the checks that need no file access: someone at a
@@ -129,7 +143,7 @@ func askHomebrewSetup(executable string, options setupOptions, in io.Reader, log
 }
 
 // blaxelInAgents reports whether Blaxel skills or MCP servers of any kind are
-// already there.
+// already there, the Blaxel plugin's server included.
 func blaxelInAgents(options setupOptions, agents []agentsetup.SkillsAgent) bool {
 	if len(agentsetup.InstalledBlaxelSkills(options.home, options.env)) > 0 {
 		return true
@@ -140,7 +154,7 @@ func blaxelInAgents(options setupOptions, agents []agentsetup.SkillsAgent) bool 
 			continue
 		}
 		for _, server := range []agentsetup.MCPServer{options.resourceServer, options.documentsServer} {
-			if target.Entry(options.mcp, server.Name) != nil {
+			if target.Entry(options.mcp, server.Name) != nil || server.Plugin && target.PluginServes(options.mcp) {
 				return true
 			}
 		}

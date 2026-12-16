@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -296,4 +299,47 @@ func TestAskHomebrewSetupOnlyFromHomebrew(t *testing.T) {
 	require.False(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
 	require.Empty(t, recorder.text(t))
 	require.NoFileExists(t, offerMarker(home))
+}
+
+func TestHomebrewOfferNeedsTheQuestionOnATerminal(t *testing.T) {
+	only := func(streams ...*os.File) func(int) bool {
+		return func(fd int) bool {
+			return slices.ContainsFunc(streams, func(stream *os.File) bool { return int(stream.Fd()) == fd })
+		}
+	}
+	require.True(t, homebrewOfferTerminal(only(os.Stdin, os.Stdout, os.Stderr)))
+	require.False(t, homebrewOfferTerminal(only(os.Stdin, os.Stdout)), "stderr redirected: the question would be invisible")
+	require.False(t, homebrewOfferTerminal(only(os.Stdout, os.Stderr)))
+	require.False(t, homebrewOfferTerminal(only(os.Stdin, os.Stderr)))
+}
+
+// A saved autoupdate off stops automatic updates, not an install the user
+// approves, and the preference stays saved.
+func TestAskHomebrewSetupInstallsSkillsDespiteAutoupdateOff(t *testing.T) {
+	home, binary, options, recorder := newHomebrewOffer(t)
+	off := false
+	require.NoError(t, agentsetup.WriteSkillsUpdateState(home, agentsetup.SkillsUpdateState{AutoUpdate: &off}))
+	require.True(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+	require.Len(t, recorder.skillsAgents, 1)
+	state, err := agentsetup.ReadSkillsUpdateState(home)
+	require.NoError(t, err)
+	require.NotNil(t, state.AutoUpdate)
+	require.False(t, *state.AutoUpdate)
+
+	// An automatic refresh still respects it.
+	recorder.skillsAgents = nil
+	runSetupRefresh(context.Background(), options)
+	require.Empty(t, recorder.skillsAgents)
+}
+
+func TestAskHomebrewSetupSkipsAgentsWithTheBlaxelPlugin(t *testing.T) {
+	home, binary, options, recorder := newHomebrewOffer(t)
+	plugin := filepath.Join(home, "plugin", "blaxel")
+	writeTestFile(t, filepath.Join(home, ".claude", "plugins", "installed_plugins.json"),
+		`{"plugins":{"blaxel@blaxel":[{"installPath":`+strconv.Quote(plugin)+`}]}}`)
+	writeTestFile(t, filepath.Join(plugin, ".mcp.json"), `{"mcpServers":{"blaxel":{"url":"https://api.blaxel.ai/v0/mcp"}}}`)
+	require.False(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+	require.Empty(t, recorder.text(t))
+	require.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel-docs"))
+	require.FileExists(t, offerMarker(home))
 }
