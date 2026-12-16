@@ -46,20 +46,17 @@ archives:
       - goos: windows
         format: zip
 
+# release-please writes the release notes (CHANGELOG.md) into a draft release
+# for the tag. GoReleaser fills that draft with the binaries, keeps its notes,
+# and publishes it once every asset is uploaded. A rerun after a partial upload
+# replaces the assets already on the draft instead of failing on them.
 changelog:
-  sort: asc
-  filters:
-    exclude:
-      - "^docs:"
-      - "^test:"
+  disable: true
 
 release:
-  header: |
-    ## Blaxel CLI: {{ .Tag }} ({{ .Date }})
-
-    See our amazing latest updates below.
-  footer: |
-    Have a good one.
+  use_existing_draft: true
+  replace_existing_artifacts: true
+  mode: keep-existing
 
 brews:
   - name: blaxel

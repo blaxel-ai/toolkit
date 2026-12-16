@@ -3,12 +3,16 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/commit-titles.yaml': []
     '.github/workflows/dependency-verification.yml':
         - 'actions/checkout@v6.1.0'
         - 'actions/setup-go@v6.5.0'
     '.github/workflows/integration-tests.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/setup-go@v6.5.0'
+    '.github/workflows/release-please.yaml':
+        - 'actions/create-github-app-token@v3.4.0'
+        - 'googleapis/release-please-action@v5.0.2'
     '.github/workflows/release.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/create-github-app-token@v3.4.0'
@@ -58,6 +62,11 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
+    'googleapis/release-please-action@v5.0.2':
+        ref: 'v5.0.2'
+        commit: 'sha1-668c1de704f17c706ec89857d41bc761a4835d9a'
+        owner_id: 16785467
+        repo_id: 262236530
     'goreleaser/goreleaser-action@v7.3.0':
         ref: 'v7.3.0'
         commit: 'sha1-a4f02ab5355a589de60d917a659ce617ed19b3de'
