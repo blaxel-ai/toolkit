@@ -30,6 +30,8 @@ brew install blaxel
 bl setup
 ```
 
+Homebrew cannot ask questions during `brew install`, so if you skip `bl setup`, the first `bl` command you run in a terminal asks once: `Add them now? [Y/n]`. Enter or `y` adds the Blaxel skills and MCP servers to the coding agents it found; `n` adds nothing, and `bl setup` stays available. It is never asked without a terminal, in CI, when a coding agent runs `bl`, when Blaxel is already in your agents, or with `BL_INSTALL_SETUP=false`.
+
 Releases are also on [GitHub](https://github.com/blaxel-ai/toolkit/releases); see [docs.blaxel.ai](https://docs.blaxel.ai/cli-reference/introduction) for more.
 
 ## Quick Start

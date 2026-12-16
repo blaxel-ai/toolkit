@@ -59,6 +59,9 @@ type setupOptions struct {
 	trackingConfigured              func() bool
 	trackingEnabled                 func() bool
 	setTracking                     func(bool)
+	// adding is set when the user has just approved adding Blaxel, so the
+	// refresh summary reports an install rather than a refresh.
+	adding bool
 }
 
 func SetupCmd() *cobra.Command {
@@ -981,7 +984,11 @@ func runSetupRefresh(ctx context.Context, options setupOptions) {
 			parts[0] = "skills unavailable"
 			problems++
 		} else {
-			parts[0] = fmt.Sprintf("%d skills refreshed", len(result.Skills))
+			verb := "refreshed"
+			if options.adding {
+				verb = "installed"
+			}
+			parts[0] = fmt.Sprintf("%d skills %s", len(result.Skills), verb)
 			if len(result.Preserved) > 0 {
 				parts[0] += fmt.Sprintf(", %d externally managed kept", len(result.Preserved))
 			}
@@ -1011,5 +1018,9 @@ func runSetupRefresh(ctx context.Context, options setupOptions) {
 	if problems > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s; retry with bl setup", problems, plural(problems, "problem", "problems")))
 	}
-	_, _ = fmt.Fprintln(options.out, "Blaxel setup refresh: "+strings.Join(parts, "; ")+".")
+	title := "Blaxel setup refresh: "
+	if options.adding {
+		title = "Blaxel added to your coding agents: "
+	}
+	_, _ = fmt.Fprintln(options.out, title+strings.Join(parts, "; ")+".")
 }

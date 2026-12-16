@@ -83,6 +83,18 @@ func CIEnvironment(env func(string) string) bool {
 	return false
 }
 
+// CodingAgentEnvironment reports whether a coding agent runs this process, from
+// the markers agents set in their shells (the same list as install.sh). Nobody
+// at such a terminal should be asked a question.
+func CodingAgentEnvironment(env func(string) string) bool {
+	for _, name := range []string{"CLAUDECODE", "CURSOR_AGENT", "GEMINI_CLI", "CODEX_THREAD_ID", "CODEX_SANDBOX", "OPENCODE", "GOOSE_TERMINAL", "AGENT", "AI_AGENT"} {
+		if env(name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func InstallSkillsOnce() error {
 	skillsInstallOnce.Do(func() { skillsInstallError = runSkillsInstall() })
 	return skillsInstallError
