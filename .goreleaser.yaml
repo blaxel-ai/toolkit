@@ -67,9 +67,10 @@ brews:
       for your coding agents (Claude Code, Codex, Cursor, ...):
         bl setup
 
-      Nothing is added to your coding agents until you approve it. Skills and
-      MCP servers you installed are refreshed after an upgrade
-      (BL_INSTALL_SKILLS=false or BL_INSTALL_MCP=false skips that).
+      If you skip it, the first bl command you run in a terminal asks once
+      whether to add them. Nothing is added to your coding agents until you
+      approve it. Skills and MCP servers you installed are refreshed after an
+      upgrade (BL_INSTALL_SKILLS=false or BL_INSTALL_MCP=false skips that).
     homepage: "https://www.blaxel.ai"
     skip_upload: auto
     install: |

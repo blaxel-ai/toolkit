@@ -1,9 +1,14 @@
 package cli
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -166,4 +171,175 @@ func TestHomebrewRefreshFor(t *testing.T) {
 		install()
 	}
 	require.Equal(t, 4, refreshed)
+}
+
+// newHomebrewOffer is a Homebrew keg, a home with Codex and Cursor, and setup
+// options that record what would be installed.
+func newHomebrewOffer(t *testing.T) (string, string, setupOptions, *setupRecorder) {
+	t.Helper()
+	home := t.TempDir()
+	for _, dir := range []string{".codex", ".cursor"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(home, dir), 0755))
+	}
+	binary := createSkillsKeg(t, t.TempDir(), "1.2.3")
+	recorder := &setupRecorder{}
+	options := testSetupOptions(t, home, map[string]string{}, recorder)
+	return home, binary, options, recorder
+}
+
+func offerMarker(home string) string {
+	return filepath.Join(home, ".blaxel", "setup", "homebrew", "offered")
+}
+
+func TestHomebrewOfferAllowedOnlyForSomeoneAtATerminal(t *testing.T) {
+	env := func(values map[string]string) func(string) string {
+		return func(key string) string { return values[key] }
+	}
+	require.True(t, homebrewOfferAllowed([]string{"get", "agents"}, noEnv, true))
+	require.True(t, homebrewOfferAllowed([]string{"get", "mcp"}, noEnv, true), "an argument is not the command")
+	require.True(t, homebrewOfferAllowed(nil, noEnv, true))
+	require.False(t, homebrewOfferAllowed([]string{"get", "agents"}, noEnv, false), "no terminal")
+	for _, values := range []map[string]string{
+		{"CI": "true"},
+		{"CLAUDECODE": "1"},
+		{"CURSOR_AGENT": "1"},
+		{"CODEX_SANDBOX": "seatbelt"},
+		{"BL_INSTALL_SETUP": "false"},
+		{agentsetup.SkillsInstallEnv: "false", mcpInstallEnv: "false"},
+	} {
+		require.False(t, homebrewOfferAllowed([]string{"get", "agents"}, env(values), true), values)
+	}
+	for _, args := range [][]string{{"mcp"}, {"-w", "w", "mcp"}, {"setup"}, {"skills", "install"}, {"upgrade"}, {"version"}, {"help"},
+		{"completion", "zsh"}, {"__complete", "get", ""}, {"--help"}, {"get", "-h"}, {"--version"}} {
+		require.False(t, homebrewOfferAllowed(args, noEnv, true), args)
+	}
+}
+
+func TestAskHomebrewSetupYesByDefault(t *testing.T) {
+	home, binary, options, recorder := newHomebrewOffer(t)
+	require.True(t, askHomebrewSetup(binary, options, strings.NewReader("\n"), func() bool { return false }))
+	text := recorder.text(t)
+	require.Contains(t, text, "Blaxel can add its agent skills and MCP servers to Codex and Cursor.")
+	require.Contains(t, text, "[Y/n]")
+	require.Contains(t, text, "Blaxel added to your coding agents: 2 skills installed; MCP 4 added")
+	require.Contains(t, text, "Run bl login")
+	require.Len(t, recorder.skillsAgents, 1)
+	for _, agent := range []string{"codex", "cursor"} {
+		require.NotNil(t, agentsetup.MCPTargets[agent].Entry(options.mcp, "blaxel"), agent)
+		require.NotNil(t, agentsetup.MCPTargets[agent].Entry(options.mcp, "blaxel-docs"), agent)
+	}
+	require.FileExists(t, offerMarker(home))
+	// Asked once.
+	require.False(t, askHomebrewSetup(binary, options, strings.NewReader("\n"), func() bool { return false }))
+}
+
+func TestAskHomebrewSetupNoAddsNothing(t *testing.T) {
+	for _, answer := range []string{"n\n", "no\n", "", "whatever\n"} {
+		t.Run(answer, func(t *testing.T) {
+			home, binary, options, recorder := newHomebrewOffer(t)
+			require.True(t, askHomebrewSetup(binary, options, strings.NewReader(answer), func() bool { return true }))
+			require.Contains(t, recorder.text(t), "Nothing was added. Run bl setup")
+			require.Empty(t, recorder.skillsAgents)
+			for _, agent := range []string{"codex", "cursor"} {
+				require.Nil(t, agentsetup.MCPTargets[agent].Entry(options.mcp, "blaxel"), agent)
+			}
+			require.NoDirExists(t, filepath.Join(home, ".agents"))
+			require.FileExists(t, offerMarker(home), "a no is not asked again")
+			require.False(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+			require.Empty(t, recorder.skillsAgents)
+		})
+	}
+}
+
+func TestAskHomebrewSetupKeepsWhatFollowsTheAnswer(t *testing.T) {
+	_, binary, options, _ := newHomebrewOffer(t)
+	in := strings.NewReader("n\nnext input\n")
+	askHomebrewSetup(binary, options, in, func() bool { return true })
+	rest, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.Equal(t, "next input\n", string(rest))
+}
+
+func TestAskHomebrewSetupHonorsAPartTurnedOff(t *testing.T) {
+	_, binary, options, recorder := newHomebrewOffer(t)
+	options.env = func(key string) string {
+		if key == mcpInstallEnv {
+			return "false"
+		}
+		return ""
+	}
+	require.True(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+	require.Len(t, recorder.skillsAgents, 1)
+	require.Nil(t, agentsetup.MCPTargets["codex"].Entry(options.mcp, "blaxel"))
+	require.NotContains(t, recorder.text(t), "Run bl login")
+}
+
+func TestAskHomebrewSetupSkipsUsersWhoAlreadyHaveBlaxel(t *testing.T) {
+	home, binary, options, recorder := newHomebrewOffer(t)
+	writeTestFile(t, filepath.Join(home, ".cursor", "mcp.json"), hostedCursorConfig)
+	require.False(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+	require.Empty(t, recorder.text(t))
+	require.FileExists(t, offerMarker(home), "never asked later either")
+}
+
+func TestAskHomebrewSetupWaitsForACodingAgent(t *testing.T) {
+	home := t.TempDir()
+	binary := createSkillsKeg(t, t.TempDir(), "1.2.3")
+	recorder := &setupRecorder{}
+	options := testSetupOptions(t, home, map[string]string{}, recorder)
+	require.False(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+	require.NoFileExists(t, offerMarker(home), "asked once an agent is installed")
+	require.NoDirExists(t, filepath.Join(home, ".agents"))
+}
+
+func TestAskHomebrewSetupOnlyFromHomebrew(t *testing.T) {
+	home, _, options, recorder := newHomebrewOffer(t)
+	binary := filepath.Join(t.TempDir(), "bin", "bl")
+	writeTestFile(t, binary, "binary fixture")
+	require.False(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+	require.Empty(t, recorder.text(t))
+	require.NoFileExists(t, offerMarker(home))
+}
+
+func TestHomebrewOfferNeedsTheQuestionOnATerminal(t *testing.T) {
+	only := func(streams ...*os.File) func(int) bool {
+		return func(fd int) bool {
+			return slices.ContainsFunc(streams, func(stream *os.File) bool { return int(stream.Fd()) == fd })
+		}
+	}
+	require.True(t, homebrewOfferTerminal(only(os.Stdin, os.Stdout, os.Stderr)))
+	require.False(t, homebrewOfferTerminal(only(os.Stdin, os.Stdout)), "stderr redirected: the question would be invisible")
+	require.False(t, homebrewOfferTerminal(only(os.Stdout, os.Stderr)))
+	require.False(t, homebrewOfferTerminal(only(os.Stdin, os.Stderr)))
+}
+
+// A saved autoupdate off stops automatic updates, not an install the user
+// approves, and the preference stays saved.
+func TestAskHomebrewSetupInstallsSkillsDespiteAutoupdateOff(t *testing.T) {
+	home, binary, options, recorder := newHomebrewOffer(t)
+	off := false
+	require.NoError(t, agentsetup.WriteSkillsUpdateState(home, agentsetup.SkillsUpdateState{AutoUpdate: &off}))
+	require.True(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+	require.Len(t, recorder.skillsAgents, 1)
+	state, err := agentsetup.ReadSkillsUpdateState(home)
+	require.NoError(t, err)
+	require.NotNil(t, state.AutoUpdate)
+	require.False(t, *state.AutoUpdate)
+
+	// An automatic refresh still respects it.
+	recorder.skillsAgents = nil
+	runSetupRefresh(context.Background(), options)
+	require.Empty(t, recorder.skillsAgents)
+}
+
+func TestAskHomebrewSetupSkipsAgentsWithTheBlaxelPlugin(t *testing.T) {
+	home, binary, options, recorder := newHomebrewOffer(t)
+	plugin := filepath.Join(home, "plugin", "blaxel")
+	writeTestFile(t, filepath.Join(home, ".claude", "plugins", "installed_plugins.json"),
+		`{"plugins":{"blaxel@blaxel":[{"installPath":`+strconv.Quote(plugin)+`}]}}`)
+	writeTestFile(t, filepath.Join(plugin, ".mcp.json"), `{"mcpServers":{"blaxel":{"url":"https://api.blaxel.ai/v0/mcp"}}}`)
+	require.False(t, askHomebrewSetup(binary, options, strings.NewReader("y\n"), func() bool { return true }))
+	require.Empty(t, recorder.text(t))
+	require.Nil(t, agentsetup.MCPTargets["claude-code"].Entry(options.mcp, "blaxel-docs"))
+	require.FileExists(t, offerMarker(home))
 }
