@@ -32,7 +32,7 @@ workflows:
     '.github/workflows/validate-docs.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/setup-go@v6.5.0'
-        - 'actions/setup-node@v4.4.0'
+        - 'actions/setup-node@v7.2.0'
     '.github/workflows/windows-cli-e2e.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/setup-go@v6.5.0'
@@ -52,9 +52,9 @@ dependencies:
         commit: 'sha1-924ae3a1cded613372ab5595356fb5720e22ba16'
         owner_id: 44036562
         repo_id: 192624594
-    'actions/setup-node@v4.4.0':
-        ref: 'v4.4.0'
-        commit: 'sha1-49933ea5288caeca8642d1e84afbd3f7d6820020'
+    'actions/setup-node@v7.2.0':
+        ref: 'v7.2.0'
+        commit: 'sha1-8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce'
         owner_id: 44036562
         repo_id: 189476904
     'actions/upload-artifact@v7.0.2':
