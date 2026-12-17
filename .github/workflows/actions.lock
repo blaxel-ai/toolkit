@@ -5,41 +5,41 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/commit-titles.yaml': []
     '.github/workflows/dependency-verification.yml':
-        - 'actions/checkout@v6.1.0'
+        - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v6.5.0'
     '.github/workflows/integration-tests.yaml':
-        - 'actions/checkout@v6.1.0'
+        - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v6.5.0'
     '.github/workflows/release-please.yaml':
         - 'actions/create-github-app-token@v3.4.0'
         - 'googleapis/release-please-action@v5.0.2'
     '.github/workflows/release.yaml':
-        - 'actions/checkout@v6.1.0'
+        - 'actions/checkout@v7.0.1'
         - 'actions/create-github-app-token@v3.4.0'
         - 'actions/setup-go@v6.5.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'goreleaser/goreleaser-action@v7.3.0'
         - 'peter-evans/repository-dispatch@v4.0.1'
     '.github/workflows/test-install-ps1.yaml':
-        - 'actions/checkout@v6.1.0'
+        - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v6.5.0'
     '.github/workflows/test-setup.yaml':
-        - 'actions/checkout@v6.1.0'
+        - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v6.5.0'
     '.github/workflows/unit-tests.yaml':
-        - 'actions/checkout@v6.1.0'
+        - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v6.5.0'
     '.github/workflows/validate-docs.yaml':
-        - 'actions/checkout@v6.1.0'
+        - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v6.5.0'
         - 'actions/setup-node@v4.4.0'
     '.github/workflows/windows-cli-e2e.yaml':
-        - 'actions/checkout@v6.1.0'
+        - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v6.5.0'
 dependencies:
-    'actions/checkout@v6.1.0':
-        ref: 'v6.1.0'
-        commit: 'sha1-d23441a48e516b6c34aea4fa41551a30e30af803'
+    'actions/checkout@v7.0.1':
+        ref: 'v7.0.1'
+        commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
     'actions/create-github-app-token@v3.4.0':
