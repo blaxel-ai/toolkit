@@ -6,36 +6,36 @@ workflows:
     '.github/workflows/commit-titles.yaml': []
     '.github/workflows/dependency-verification.yml':
         - 'actions/checkout@v6.1.0'
-        - 'actions/setup-go@v6.5.0'
+        - 'actions/setup-go@v7.1.0'
     '.github/workflows/integration-tests.yaml':
         - 'actions/checkout@v6.1.0'
-        - 'actions/setup-go@v6.5.0'
+        - 'actions/setup-go@v7.1.0'
     '.github/workflows/release-please.yaml':
         - 'actions/create-github-app-token@v3.4.0'
         - 'googleapis/release-please-action@v5.0.2'
     '.github/workflows/release.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/create-github-app-token@v3.4.0'
-        - 'actions/setup-go@v6.5.0'
+        - 'actions/setup-go@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'goreleaser/goreleaser-action@v7.3.0'
         - 'peter-evans/repository-dispatch@v4.0.1'
     '.github/workflows/test-install-ps1.yaml':
         - 'actions/checkout@v6.1.0'
-        - 'actions/setup-go@v6.5.0'
+        - 'actions/setup-go@v7.1.0'
     '.github/workflows/test-setup.yaml':
         - 'actions/checkout@v6.1.0'
-        - 'actions/setup-go@v6.5.0'
+        - 'actions/setup-go@v7.1.0'
     '.github/workflows/unit-tests.yaml':
         - 'actions/checkout@v6.1.0'
-        - 'actions/setup-go@v6.5.0'
+        - 'actions/setup-go@v7.1.0'
     '.github/workflows/validate-docs.yaml':
         - 'actions/checkout@v6.1.0'
-        - 'actions/setup-go@v6.5.0'
+        - 'actions/setup-go@v7.1.0'
         - 'actions/setup-node@v4.4.0'
     '.github/workflows/windows-cli-e2e.yaml':
         - 'actions/checkout@v6.1.0'
-        - 'actions/setup-go@v6.5.0'
+        - 'actions/setup-go@v7.1.0'
 dependencies:
     'actions/checkout@v6.1.0':
         ref: 'v6.1.0'
@@ -47,9 +47,9 @@ dependencies:
         commit: 'sha1-f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc'
         owner_id: 44036562
         repo_id: 642580244
-    'actions/setup-go@v6.5.0':
-        ref: 'v6.5.0'
-        commit: 'sha1-924ae3a1cded613372ab5595356fb5720e22ba16'
+    'actions/setup-go@v7.1.0':
+        ref: 'v7.1.0'
+        commit: 'sha1-d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
         owner_id: 44036562
         repo_id: 192624594
     'actions/setup-node@v4.4.0':
