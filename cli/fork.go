@@ -61,10 +61,16 @@ func parseForkArg(arg string) (resourceType, name string, err error) {
 	}
 	name = parts[1]
 	if name == "" {
-		return "", "", fmt.Errorf("missing name after '/' in %q", arg)
+		return "", "", core.MarkExpectedError(
+			fmt.Errorf("missing name after '/' in %q", arg),
+			core.CLIErrorUsage,
+		)
 	}
 	if strings.Contains(name, "/") {
-		return "", "", fmt.Errorf("resource name must not contain '/': %q", name)
+		return "", "", core.MarkExpectedError(
+			fmt.Errorf("resource name must not contain '/': %q", name),
+			core.CLIErrorUsage,
+		)
 	}
 	switch strings.ToLower(parts[0]) {
 	case "sbx", "sandbox":
@@ -72,8 +78,26 @@ func parseForkArg(arg string) (resourceType, name string, err error) {
 	case "app", "application":
 		return "application", name, nil
 	default:
-		return "", "", fmt.Errorf("unknown resource type %q in %q (use sbx or app)", parts[0], arg)
+		return "", "", core.MarkExpectedError(
+			fmt.Errorf("unknown resource type %q in %q (use sbx or app)", parts[0], arg),
+			core.CLIErrorUsage,
+		)
 	}
+}
+
+// classifyForkResponseError marks an otherwise-unclassified fork API response
+// failure as an expected operational error so it is not reported as an internal
+// CLI defect, while preserving any specific HTTP, network, or context
+// classification the SDK already produced (e.g. a 404 source sandbox, a 409
+// name conflict). On an off-nominal 2xx the shared SDK executor returns a bare
+// error ("error reading response body", "error parsing response json", or an
+// unexpected non-JSON destination type); those are server- or transport-side,
+// not a CLI bug.
+func classifyForkResponseError(err error) error {
+	if err == nil || core.IsExpectedCLIError(err) {
+		return err
+	}
+	return core.MarkExpectedError(err, core.CLIErrorOperational)
 }
 
 func ForkCmd() *cobra.Command {
@@ -130,7 +154,10 @@ If the source has no type prefix, it defaults to sandbox.`,
 				sourceType = "sandbox"
 			}
 			if sourceType != "sandbox" {
-				err := fmt.Errorf("source must be a sandbox (got %s)", sourceType)
+				err := core.MarkExpectedError(
+					fmt.Errorf("source must be a sandbox (got %s)", sourceType),
+					core.CLIErrorValidation,
+				)
 				core.PrintError("Fork", err)
 				core.ExitWithError(err)
 			}
@@ -145,8 +172,12 @@ If the source has no type prefix, it defaults to sandbox.`,
 			}
 
 			if strings.Contains(sourceName, "..") {
-				core.PrintError("Fork", fmt.Errorf("invalid sandbox name: %s", sourceName))
-				core.ExitWithError(fmt.Errorf("invalid sandbox name"))
+				err := core.MarkExpectedError(
+					fmt.Errorf("invalid sandbox name: %s", sourceName),
+					core.CLIErrorValidation,
+				)
+				core.PrintError("Fork", err)
+				core.ExitWithError(err)
 			}
 
 			client := core.GetClient()
@@ -158,7 +189,10 @@ If the source has no type prefix, it defaults to sandbox.`,
 			// carry this, and honouring the flag is not possible, so say so
 			// rather than accepting it and quietly forking at another size.
 			if cmd.Flags().Changed("memory") {
-				err := fmt.Errorf("--memory cannot be set on a fork: a fork inherits the source sandbox's memory (%d MB requested)", memory)
+				err := core.MarkExpectedError(
+					fmt.Errorf("--memory cannot be set on a fork: a fork inherits the source sandbox's memory (%d MB requested)", memory),
+					core.CLIErrorUsage,
+				)
 				core.PrintError("Fork", err)
 				core.ExitWithError(err)
 			}
@@ -176,7 +210,8 @@ If the source has no type prefix, it defaults to sandbox.`,
 			var result forkResponse
 			err = client.Post(ctx, path, reqBody, &result)
 			if err != nil {
-				core.PrintError("Fork", fmt.Errorf("failed to fork sandbox %s: %w", sourceName, err))
+				err = fmt.Errorf("failed to fork sandbox %s: %w", sourceName, classifyForkResponseError(err))
+				core.PrintError("Fork", err)
 				core.ExitWithError(err)
 			}
 
