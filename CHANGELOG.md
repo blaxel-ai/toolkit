@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.137](https://github.com/blaxel-ai/toolkit/compare/v0.1.136...v0.1.137) (2026-12-17)
+
+
+### Miscellaneous Chores
+
+* **samples:** use us-was-1 instead of the retired dev eu-dub-1 region ([#513](https://github.com/blaxel-ai/toolkit/issues/513)) ([da769e7](https://github.com/blaxel-ai/toolkit/commit/da769e7db17bcf9ec186980b43d4f9db8ed1a4e0))
+
 ## [0.1.136](https://github.com/blaxel-ai/toolkit/compare/v0.1.135...v0.1.136) (2026-12-16)
 
 
