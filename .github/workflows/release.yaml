@@ -22,7 +22,7 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           repositories: toolkit,controlplane,homebrew-blaxel,agent-skills
           permission-contents: write
-      - uses: actions/checkout@v6.1.0
+      - uses: actions/checkout@v7.0.1
       - name: Copy definition
         run: |
           git config --global user.name "github-actions[bot]"
