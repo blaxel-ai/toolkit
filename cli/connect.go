@@ -66,7 +66,7 @@ Examples:
 				core.ExitWithError(err)
 			}
 
-			workspace, token, err := sandboxTerminalAuthentication(ctx)
+			workspace, token, err := sandboxAuthentication(ctx)
 			if err != nil {
 				err = core.MarkExpectedError(err, core.CLIErrorAuthentication)
 				core.PrintError("Connect", err)
@@ -140,23 +140,44 @@ Examples:
 	return cmd
 }
 
-var loadTerminalCredentials = blaxel.LoadCredentials
+var loadStoredCredentials = blaxel.LoadCredentials
 
-func sandboxTerminalAuthentication(ctx context.Context) (string, string, error) {
+func workspaceCredentials(workspace string) (blaxel.Credentials, error) {
+	credentials, err := loadStoredCredentials(workspace)
+	if err != nil {
+		return blaxel.Credentials{}, err
+	}
+	if !credentials.IsValid() {
+		credentials = environmentCredentials(os.Getenv)
+	}
+	return credentials, nil
+}
+
+func sandboxAuthentication(ctx context.Context) (string, string, error) {
 	workspace := core.GetWorkspace()
 	if workspace == "" {
 		return "", "", fmt.Errorf("no workspace selected. Please run 'bl login' first")
 	}
-	credentials, err := loadTerminalCredentials(workspace)
+	credentials, err := workspaceCredentials(workspace)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to load credentials for workspace %q: %w", workspace, err)
 	}
 	if !credentials.IsValid() {
-		return "", "", fmt.Errorf("no valid credentials found. Please run 'bl login %s'", workspace)
+		return "", "", fmt.Errorf("no valid credentials found. Please run 'bl login %s', or set BL_API_KEY", workspace)
 	}
 	token, err := tokenForCredentials(ctx, workspace, credentials)
 	if err != nil {
 		return "", "", err
 	}
 	return workspace, token, nil
+}
+
+func environmentCredentials(getenv func(string) string) blaxel.Credentials {
+	if key := strings.TrimSpace(getenv("BL_API_KEY")); key != "" {
+		return blaxel.Credentials{APIKey: key}
+	}
+	if clientCredentials := strings.TrimSpace(getenv("BL_CLIENT_CREDENTIALS")); clientCredentials != "" {
+		return blaxel.Credentials{ClientCredentials: clientCredentials}
+	}
+	return blaxel.Credentials{}
 }
