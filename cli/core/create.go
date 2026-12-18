@@ -109,6 +109,16 @@ func runCreateFlow(
 	}
 }
 
+func newTypeArg(templateType string) string {
+	switch templateType {
+	case "application":
+		return "app"
+	case "volume-template":
+		return "volumetemplate"
+	}
+	return templateType
+}
+
 func runCreateFlowWithDeps(
 	dirArg string,
 	templateNameFlag string,
@@ -169,17 +179,20 @@ func runCreateFlowWithDeps(
 			printAvailableTemplates(templates, cfg.TemplateType)
 			return createErr
 		}
-	case cfg.NoTTY && cfg.TemplateType == "mcp":
-		// Special-case retained behavior: for MCP with --yes but no template we require directory and pick default
-		if dirArg == "" {
+	case cfg.NoTTY:
+		if len(templates) != 1 {
 			createErr := MarkExpectedError(
-				fmt.Errorf("directory name is required"),
+				fmt.Errorf("--template is required when using --yes for %s creation; run 'bl new %s --list' to see available templates", cfg.TemplateType, newTypeArg(cfg.TemplateType)),
 				CLIErrorUsage,
 			)
 			PrintError(cfg.ErrorPrefix, createErr)
 			return createErr
 		}
-		opts = CreateDefaultTemplateOptions(dirArg, "", templates)
+		if err := ensureCreateDirectoryAvailable(dirArg); err != nil {
+			PrintError(cfg.ErrorPrefix, err)
+			return err
+		}
+		opts = CreateDefaultTemplateOptions(dirArg, templates[0].Name, templates)
 	default:
 		// Interactive prompt
 		opts = promptFunc(dirArg, templates)

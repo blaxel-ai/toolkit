@@ -169,7 +169,7 @@ After Creation:
 	}
 
 	cmd.Flags().StringVarP(&templateName, "template", "t", "", "Template to use (skips interactive prompt)")
-	cmd.Flags().BoolVarP(&noTTY, "yes", "y", false, "Skip interactive prompts (job creation also requires --template)")
+	cmd.Flags().BoolVarP(&noTTY, "yes", "y", false, "Skip interactive prompts (requires --template for job, and for any type with more than one template)")
 	cmd.Flags().BoolVarP(&listTemplates, "list", "l", false, "List available templates with descriptions")
 
 	cmd.Example = `  # Interactive creation (recommended for beginners)

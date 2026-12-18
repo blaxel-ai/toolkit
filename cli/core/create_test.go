@@ -263,6 +263,96 @@ func TestRunCreateFlowWithDepsRequiresJobTemplateWithYes(t *testing.T) {
 	assert.Contains(t, stderr, "bl new job --list")
 }
 
+func TestRunCreateFlowWithDepsRequiresTemplateWithYesWhenTypeHasSeveral(t *testing.T) {
+	tests := []struct {
+		templateType string
+		listCommand  string
+	}{
+		{templateType: "sandbox", listCommand: "bl new sandbox --list"},
+		{templateType: "agent", listCommand: "bl new agent --list"},
+		{templateType: "mcp", listCommand: "bl new mcp --list"},
+		{templateType: "application", listCommand: "bl new app --list"},
+		{templateType: "volume-template", listCommand: "bl new volumetemplate --list"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.templateType, func(t *testing.T) {
+			directory := filepath.Join(t.TempDir(), "new-project")
+			var runErr error
+			stdout, stderr := captureStandardStreams(t, func() {
+				runErr = runCreateFlowWithDeps(
+					directory,
+					"",
+					CreateFlowConfig{TemplateType: tt.templateType, NoTTY: true, ErrorPrefix: "Creation"},
+					func(directory string, templates Templates) TemplateOptions {
+						t.Fatal("prompt should not run with --yes")
+						return TemplateOptions{}
+					},
+					func(opts TemplateOptions) {
+						t.Fatal("success should not run without a template")
+					},
+					createFlowDeps{
+						RetrieveTemplates: func(templateType string, noTTY bool, errorPrefix string) (Templates, error) {
+							return Templates{
+								{Template: blaxel.Template{Name: "first"}, Language: "python", Type: templateType},
+								{Template: blaxel.Template{Name: "second"}, Language: "typescript", Type: templateType},
+							}, nil
+						},
+						CloneTemplate: func(opts TemplateOptions, templates Templates, noTTY bool, errorPrefix string, spinnerTitle string) error {
+							t.Fatal("clone should not run without a template")
+							return nil
+						},
+					},
+				)
+			})
+
+			require.Error(t, runErr)
+			assert.ErrorContains(t, runErr, "--template is required when using --yes for "+tt.templateType+" creation")
+			assert.Empty(t, stdout)
+			assert.Contains(t, stderr, tt.listCommand)
+			assert.NoDirExists(t, directory)
+		})
+	}
+}
+
+func TestRunCreateFlowWithDepsUsesTheOnlyTemplateWithYes(t *testing.T) {
+	directory := filepath.Join(t.TempDir(), "new-app")
+	var cloned TemplateOptions
+	successCalled := false
+	var runErr error
+	captureStandardStreams(t, func() {
+		runErr = runCreateFlowWithDeps(
+			directory,
+			"",
+			CreateFlowConfig{TemplateType: "application", NoTTY: true, ErrorPrefix: "App creation"},
+			func(directory string, templates Templates) TemplateOptions {
+				t.Fatal("prompt should not run with --yes")
+				return TemplateOptions{}
+			},
+			func(opts TemplateOptions) {
+				successCalled = true
+			},
+			createFlowDeps{
+				RetrieveTemplates: func(templateType string, noTTY bool, errorPrefix string) (Templates, error) {
+					return Templates{{Template: blaxel.Template{Name: "app-only"}, Language: "typescript", Type: templateType}}, nil
+				},
+				CloneTemplate: func(opts TemplateOptions, templates Templates, noTTY bool, errorPrefix string, spinnerTitle string) error {
+					cloned = opts
+					return nil
+				},
+				CleanTemplate:  func(directory string) {},
+				EditBlaxelToml: func(resourceType, name, directory string) error { return nil },
+				OutputFormat:   func() string { return "" },
+			},
+		)
+	})
+
+	require.NoError(t, runErr)
+	assert.True(t, successCalled)
+	assert.Equal(t, "app-only", cloned.TemplateName)
+	assert.Equal(t, directory, cloned.Directory)
+}
+
 func TestRunCreateFlowWithDepsValidatesJobTemplateBeforeDirectory(t *testing.T) {
 	existingDirectory := t.TempDir()
 	err := runCreateFlowWithDeps(
